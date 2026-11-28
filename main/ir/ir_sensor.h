@@ -26,9 +26,13 @@
 /// 降级原则（规则 7）：`Start()` 任一步失败只打 W 日志并置为未就绪，**绝不 abort**，不影响抽奖/打印。
 class IrSensor {
 public:
-    /// 串口 `ir` 用的完整状态 = 纯逻辑快照 + 驱动层计数
+    /// 串口 `ir` / `GET /api/ir` 用的完整状态 = 参数 + 纯逻辑快照 + 驱动层计数
     struct IrStatus {
         IrPassSnapshot pass;
+        int64_t min_block_us = 0;        ///< 当前生效的最短有效遮挡
+        int64_t gap_merge_us = 0;        ///< 当前生效的空隙合并窗口
+        int pin = -1;                    ///< 引脚（-1 = 未就绪）
+        int blocked_level = -1;          ///< 遮挡电平
         bool ready = false;
         int raw_level = -1;              ///< 引脚原始电平（-1 = 未就绪）
         int64_t raw_edges = 0;           ///< ISR 看到的边沿总数（异常增长 = 比较器抖动/干扰）
@@ -46,10 +50,18 @@ public:
 
     /// 日志 TAG（串口 `ir debug on|off` 用它切换明细日志级别）
     static constexpr const char* kLogTag = "IrPass";
+    /// 出厂参数（board_common.h 的宏；串口 irsim 自检与网页「恢复默认」都用它）
+    static constexpr IrPassParams kDefaults{IR_MIN_BLOCK_US, IR_GAP_MERGE_US};
 
     /// 启动；失败只降级。重复调用无效果（已就绪直接返回 true）。
-    bool Start();
+    /// @param params 初始参数（调用方从 Settings 读出；这里再过一次 IrParamsCheck，非法则回落板级默认并告警）
+    bool Start(const IrPassParams& params = IrPassParams{});
     bool ready() const { return ready_.load(); }
+
+    /// 运行期改参数（任意线程）：先过校验，失败返回 false 且不改；成功立即生效。
+    bool ApplyParams(int64_t min_block_us, int64_t gap_merge_us);
+    /// 当前生效参数（线程安全）
+    IrPassParams Params() const;
 
     /// 线程安全的状态快照（控制台任务调用）
     IrStatus Status() const;
@@ -102,7 +114,7 @@ private:
     static_assert(kStormWindowEdges * 1000000 / kStormWindowUs >= 10000,
                   "风暴判定门限不应低于 10 kHz：正常物体最短遮挡 1 ms，两沿间隔 ≥ 1000 µs");
 
-    IrPassCounter counter_{{IR_MIN_BLOCK_US, IR_GAP_MERGE_US}};
+    IrPassCounter counter_{kDefaults};
     QueueHandle_t queue_ = nullptr;
     TaskHandle_t task_ = nullptr;
     SemaphoreHandle_t mutex_ = nullptr;

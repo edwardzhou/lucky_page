@@ -43,6 +43,11 @@ TEST(Settings, NetworkResetClearsOnlyNetworkFields) {
     s.set_total_draws(sentinel_draws);
     const std::string sentinel_prefix = "SENTINEL-";
     s.set_ticket_prefix(sentinel_prefix);
+    // 红外计数时间参数（2026-11-28 可配置）：属用户调参，不是网络配置 —— 复位后必须原样
+    const int sentinel_ir_min = s.ir_min_block_us() + 7;
+    const int sentinel_ir_gap = s.ir_gap_merge_us() + 11;
+    s.set_ir_min_block_us(sentinel_ir_min);
+    s.set_ir_gap_merge_us(sentinel_ir_gap);
 
     s.ResetNetworkConfig();
 
@@ -63,9 +68,13 @@ TEST(Settings, NetworkResetClearsOnlyNetworkFields) {
     EXPECT_STREQ(sentinel_shop.c_str(), s.shop_name().c_str());
     EXPECT_EQ(sentinel_draws, s.total_draws());
     EXPECT_STREQ(sentinel_prefix.c_str(), s.ticket_prefix().c_str());
+    EXPECT_EQ(sentinel_ir_min, s.ir_min_block_us());
+    EXPECT_EQ(sentinel_ir_gap, s.ir_gap_merge_us());
 
     // 收尾：把两个字段还原成出厂默认，避免影响后续测试/真机数据
     s.set_shop_name("幸运翻页机");
     s.set_total_draws(sentinel_draws - 123);
+    s.set_ir_min_block_us(sentinel_ir_min - 7);
+    s.set_ir_gap_merge_us(sentinel_ir_gap - 11);
     s.SaveSync();
 }

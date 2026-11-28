@@ -346,4 +346,41 @@ for (const o of [{ fetchReject: true }, { httpError: true }, { badJson: true }])
     assert.equal(shown(quiet), false, '已配网时自动判定不弹');
 }
 
-console.log('PASS: 未配网提示 判定/会话标记/不再提示/接口与存储兜底/弹窗缺失/并发/去配网跳转/复选框/9 页接线/自动判定 共 16 组用例');
+// 17) 导航一致性（specs/2026-11-28-ir-params-ui §8）：侧栏 markup 在每个页面各有一份，手改最容易漏页 ——
+//     每个 html 都要有且只有 1 个「红外计数」导航项，且紧跟在「网络连接」之后（"设备与品牌"分组末尾）；
+//     ir.html 自身带 class="on" aria-current="page"，其它页不得带（高亮由 app.js 按 URL 判定，静态 on 只是预渲染提示）。
+{
+    const pages = fs.readdirSync(ASSETS).filter((f) => f.endsWith('.html'));
+    assert.ok(pages.length >= 10, `页面数异常：${pages.length}（应有 10 页，含 ir.html）`);
+    for (const p of pages) {
+        const html = fs.readFileSync(new URL(p, ASSETS), 'utf8');
+        const count = html.split('href="./ir.html"').length - 1;
+        assert.equal(count, 1, `${p} 应有且只有 1 个 ir.html 导航项（实际 ${count}）`);
+        const at = html.indexOf('href="./ir.html"');
+        const after = html.indexOf('<span>网络连接</span></a>');
+        assert.ok(after > 0 && at > after, `${p} 的 ir.html 导航项应紧跟在「网络连接」之后`);
+        assert.ok(html.indexOf('</nav>', after) > at, `${p} 的 ir.html 导航项应在同一个 nav 内`);
+        const self = html.includes('data-page="ir"');
+        const marked = html.includes('href="./ir.html" class="on" aria-current="page"');
+        assert.equal(marked, self, `${p}：只有 ir.html 自身带 class="on"（self=${self} marked=${marked}）`);
+    }
+}
+
+// 18) 页面身份一致（2026-11-28 真机截图抓到：ir.html 由 sound.html 派生时漏改顶栏面包屑，手机端顶栏显示成「音效」）：
+//     每页 面包屑 == <h1>，<title> 以 <h1> 开头，data-page == 文件名。派生页面必须过这一关。
+{
+    const pages = fs.readdirSync(ASSETS).filter((f) => f.endsWith('.html'));
+    for (const p of pages) {
+        const html = fs.readFileSync(new URL(p, ASSETS), 'utf8');
+        const h1 = (html.match(/<h1>([^<]+)<\/h1>/) || [])[1];
+        const crumb = (html.match(/<span class="lp-breadcrumb-slash">\/<\/span><span>([^<]+)<\/span>/) || [])[1];
+        const title = (html.match(/<title>([^<]+)<\/title>/) || [])[1];
+        const page = (html.match(/data-page="([^"]+)"/) || [])[1];
+        assert.ok(h1 && crumb && title && page, `${p}：缺少 h1 / 面包屑 / title / data-page 之一`);
+        assert.equal(crumb, h1, `${p}：顶栏面包屑「${crumb}」应等于 h1「${h1}」`);
+        assert.ok(title.startsWith(h1), `${p}：<title>「${title}」应以「${h1}」开头`);
+        assert.equal(page, p.replace(/\.html$/, ''), `${p}：data-page「${page}」应等于文件名`);
+    }
+}
+
+console.log('PASS: 未配网提示 判定/会话标记/不再提示/接口与存储兜底/弹窗缺失/并发/去配网跳转/复选框/10 页接线/自动判定/导航一致/页面身份一致 共 18 组用例');

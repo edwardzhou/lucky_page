@@ -8,6 +8,7 @@
 用法：python3 scripts/web_smoke.py 192.168.5.71
 """
 import json
+import os
 import sys
 import urllib.request
 
@@ -15,7 +16,9 @@ from playwright.sync_api import sync_playwright
 
 IP = sys.argv[1] if len(sys.argv) > 1 else "192.168.5.71"
 BASE = f"http://{IP}"
-PAGES = ["index", "prizes", "receipt", "pages", "logo", "calibrate", "wifi", "sound", "sdcard"]
+# 浏览器通道：Windows 上没有 playwright 自带的 chromium 时，用系统 Edge：set LUCKY_BROWSER_CHANNEL=msedge
+LAUNCH_KW = ({"channel": os.environ["LUCKY_BROWSER_CHANNEL"]} if os.environ.get("LUCKY_BROWSER_CHANNEL") else {})
+PAGES = ["index", "prizes", "receipt", "pages", "logo", "calibrate", "wifi", "sound", "sdcard", "ir"]
 passed, failed = [], []
 
 
@@ -60,7 +63,7 @@ def main():
           f"状态 {status0.get('state')}")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(**LAUNCH_KW)
         ctx = browser.new_context(viewport={"width": 1440, "height": 900})
 
         # 新设备没上传 Logo 时 GET /api/logo 本来就是 404（api_verify 同样视作正常）：

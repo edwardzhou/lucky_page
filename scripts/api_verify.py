@@ -82,7 +82,7 @@ print(f"=== lucky-page HTTP API 验收 @ {ROOT} ===\n")
 
 print("① 静态页面（通配匹配修复的回归项）")
 for page in ["/", "/index.html", "/prizes.html", "/receipt.html", "/logo.html",
-             "/calibrate.html", "/wifi.html", "/pages.html", "/sound.html"]:
+             "/calibrate.html", "/wifi.html", "/pages.html", "/sound.html", "/ir.html"]:
     code, data, _ = call("GET", page)
     check(f"GET {page} → 200 且是 HTML", code == 200 and b"<html" in data.lower(),
           f"HTTP {code}")
@@ -93,6 +93,7 @@ for path, key in [
     ("/api/lottery/status", "state"),
     ("/api/prizes", "tiers"),
     ("/api/pages", "total_pages"),
+    ("/api/ir", "min_block_us"),
     ("/api/receipt", "shop_name"),
     ("/api/receipt/preview", "text"),
     ("/api/receipt/template", "blocks"),
@@ -205,6 +206,31 @@ if code == 200:
     lap = json.loads(call("GET", "/api/lottery/status")[1])
     code2, data2, _ = call("GET", "/api/status")
     check("校时后 /api/status time_synced 或 now 合理", code2 == 200 and b"now" in data2)
+
+print("\n⑤c 红外计数时间参数（specs/2026-11-28-ir-params-ui；可逆：改 → 读回 → 还原；负例不落库）")
+code, data, _ = call("GET", "/api/ir")
+ir0 = json.loads(data) if code == 200 else None
+check("GET /api/ir 含参数/默认值/状态", ir0 is not None and "min_block_us" in ir0 and "defaults" in ir0
+      and "edge_rate" in ir0.get("status", {}), f"HTTP {code}: {data[:120]!r}")
+expect_status("PUT 参数越界 → 400", "PUT", "/api/ir", 400, json.dumps({"min_block_us": 999999}))
+expect_status("PUT min == gap（都在范围内）→ 400", "PUT", "/api/ir", 400,
+              json.dumps({"min_block_us": 100000, "gap_merge_us": 100000}))
+expect_status("PUT 非整数 → 400", "PUT", "/api/ir", 400, json.dumps({"gap_merge_us": 1000.5}))
+expect_status("PUT 缺字段 → 400", "PUT", "/api/ir", 400, "{}")
+if ir0 is not None:
+    try:
+        code, body, _ = call("PUT", "/api/ir", json.dumps({"min_block_us": 2000, "gap_merge_us": 1500000}))
+        back = json.loads(call("GET", "/api/ir")[1])
+        check("PUT 合法值 → 200 且 GET 读回立即生效", code == 200 and back.get("min_block_us") == 2000
+              and back.get("gap_merge_us") == 1500000,
+              f"HTTP {code}；读回 {back.get('min_block_us')}/{back.get('gap_merge_us')}")
+    finally:
+        # 铁律 17：还原用整体原值，不猜；还原后必须读回复核
+        call("PUT", "/api/ir", json.dumps({"min_block_us": ir0["min_block_us"], "gap_merge_us": ir0["gap_merge_us"]}))
+        back = json.loads(call("GET", "/api/ir")[1])
+        check("还原后与原始一致", back.get("min_block_us") == ir0["min_block_us"]
+              and back.get("gap_merge_us") == ir0["gap_merge_us"],
+              f"读回 {back.get('min_block_us')}/{back.get('gap_merge_us')}")
 
 print("\n⑤b 行程偏移调整（标定「页码调整模式」；改完必须还原）")
 code, data, _ = call("GET", "/api/adjust")

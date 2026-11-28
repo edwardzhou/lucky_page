@@ -30,6 +30,27 @@ struct IrPassParams {
     int64_t gap_merge_us = 1000000;     ///< 空隙合并窗口（µs）；非法（<1）按 1 兜底
 };
 
+// ---- 参数可配置（设计 specs/2026-11-28-ir-params-ui.md §1）：范围与关系校验（纯函数）----
+constexpr int64_t kIrMinBlockMinUs = 0;         // 0 = 不滤毛刺
+constexpr int64_t kIrMinBlockMaxUs = 100000;    // 100 ms
+constexpr int64_t kIrGapMergeMinUs = 100000;    // 100 ms
+constexpr int64_t kIrGapMergeMaxUs = 10000000;  // 10 s
+// ⚠ 用户约束"不同物体间隔 ≥ 2 s"不再用断言锁死（要可配置），改为页面在 gap ≥ 2 s 时提示；后端放行到 10 s。
+
+enum class IrParamIssue {
+    kOk = 0,
+    kMinBlockRange,   ///< min_block_us 不在 [kIrMinBlockMinUs, kIrMinBlockMaxUs]
+    kGapRange,        ///< gap_merge_us 不在 [kIrGapMergeMinUs, kIrGapMergeMaxUs]
+    kMinNotLess,      ///< min_block_us ≥ gap_merge_us（否则"确认"永远晚于"结束"）
+};
+/// 按顺序返回**首个**问题（范围先于关系）
+IrParamIssue IrParamsCheck(int64_t min_block_us, int64_t gap_merge_us);
+/// 问题的中文说明（接口/页面共用，不回空串）
+const char* IrParamIssueText(IrParamIssue issue);
+
+/// 状态的中文说明（串口 `ir` 与 `GET /api/ir` 共用口径，不回空串）
+const char* IrStateName(IrPassState state);
+
 struct IrPassEvent {
     enum class Kind {
         kNone = 0,
@@ -88,6 +109,10 @@ public:
     /// 清零计数与统计；**不打断**进行中的经过（状态与到期时刻不变）
     void Reset();
 
+    /// 运行期改参数：先过 `IrParamsCheck`，失败返回 false 且**不改**；成功立即生效
+    /// （进行中的经过，其"结束"到期时刻按新窗口重算）。任意时刻可调。
+    bool SetParams(int64_t min_block_us, int64_t gap_merge_us);
+
     int64_t min_block_us() const { return min_block_us_; }
     int64_t gap_merge_us() const { return gap_merge_us_; }
 
@@ -98,8 +123,8 @@ private:
     IrPassEvent EndPass(int64_t now_us);
     void Emit(const IrPassEvent& ev) { if (cb_) cb_(ev); }
 
-    const int64_t min_block_us_;
-    const int64_t gap_merge_us_;
+    int64_t min_block_us_;   ///< 可运行期修改（SetParams）
+    int64_t gap_merge_us_;
 
     IrPassState state_ = IrPassState::kIdle;
     bool level_blocked_ = false;

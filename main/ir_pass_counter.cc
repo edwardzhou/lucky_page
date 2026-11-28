@@ -4,6 +4,48 @@ IrPassCounter::IrPassCounter(const IrPassParams& params)
     : min_block_us_(params.min_block_us < 0 ? 0 : params.min_block_us),
       gap_merge_us_(params.gap_merge_us < 1 ? 1 : params.gap_merge_us) {}
 
+IrParamIssue IrParamsCheck(int64_t min_block_us, int64_t gap_merge_us) {
+    if (min_block_us < kIrMinBlockMinUs || min_block_us > kIrMinBlockMaxUs) {
+        return IrParamIssue::kMinBlockRange;
+    }
+    if (gap_merge_us < kIrGapMergeMinUs || gap_merge_us > kIrGapMergeMaxUs) {
+        return IrParamIssue::kGapRange;
+    }
+    if (min_block_us >= gap_merge_us) return IrParamIssue::kMinNotLess;
+    return IrParamIssue::kOk;
+}
+
+const char* IrParamIssueText(IrParamIssue issue) {
+    switch (issue) {
+        case IrParamIssue::kOk:
+            return "参数合法";
+        case IrParamIssue::kMinBlockRange:
+            return "最短有效遮挡必须在 0 ~ 100 毫秒之间";
+        case IrParamIssue::kGapRange:
+            return "空隙合并窗口必须在 100 毫秒 ~ 10 秒之间";
+        case IrParamIssue::kMinNotLess:
+            return "最短有效遮挡必须小于空隙合并窗口";
+    }
+    return "参数非法";
+}
+
+const char* IrStateName(IrPassState state) {
+    switch (state) {
+        case IrPassState::kIdle: return "畅通（等待物体）";
+        case IrPassState::kPending: return "出现遮挡，待确认";
+        case IrPassState::kBlocked: return "遮挡中（已计数）";
+        case IrPassState::kClearing: return "刚恢复畅通，判断空隙/结束";
+    }
+    return "?";
+}
+
+bool IrPassCounter::SetParams(int64_t min_block_us, int64_t gap_merge_us) {
+    if (IrParamsCheck(min_block_us, gap_merge_us) != IrParamIssue::kOk) return false;
+    min_block_us_ = min_block_us;
+    gap_merge_us_ = gap_merge_us;
+    return true;   // 到期时刻由 NextDeadlineUs() 按新参数现算，进行中的经过自然按新窗口结束
+}
+
 // ============================================================================
 // 时间单调保护：多来源时间戳（ISR / 控制台注入 / tick）交错时可能"倒流"，
 // 按上次时刻处理即可 —— 否则会出现负时长并误判成毛刺或空隙。

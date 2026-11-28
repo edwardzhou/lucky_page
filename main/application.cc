@@ -290,8 +290,14 @@ void Application::InitButton() {
 
 void Application::InitIrSensor() {
     // 红外避障计数属"测试/计量"功能：任一步失败都只降级，绝不影响抽奖/打印（规则 7）
+    // 参数来自 Settings（Web/串口可改，立即生效；设计 specs/2026-11-28-ir-params-ui.md），
+    // 驱动层不直接依赖 Settings —— 这里读出后传进去，Start() 内再校验一次
+    auto& settings = Settings::GetInstance();
+    IrPassParams params;
+    params.min_block_us = settings.ir_min_block_us();
+    params.gap_merge_us = settings.ir_gap_merge_us();
     ir_sensor_ = std::make_unique<IrSensor>();
-    if (!ir_sensor_->Start()) {
+    if (!ir_sensor_->Start(params)) {
         ESP_LOGW(TAG, "红外避障模块未就绪（不影响抽奖/打印；原因见上方 IrPass 日志，串口 ir 可查）");
         return;
     }

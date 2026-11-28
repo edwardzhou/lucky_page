@@ -694,17 +694,6 @@ static void CmdRstBtn() {
     }
 }
 
-// 状态名（与 IrPass 日志口径一致；纯逻辑层不产生字符串，放这里避免驱动层暴露内部）
-static const char* StateNameIr(IrPassState s) {
-    switch (s) {
-        case IrPassState::kIdle: return "畅通（等待物体）";
-        case IrPassState::kPending: return "出现遮挡，待确认";
-        case IrPassState::kBlocked: return "遮挡中（已计数）";
-        case IrPassState::kClearing: return "刚恢复畅通，判断空隙/结束";
-    }
-    return "?";
-}
-
 // ir [reset | debug on|off] —— 红外避障物体经过计数：状态/统计/接线自检
 // 当前电平用于现场核对极性：遮挡=低时，光束畅通应读到 1；若畅通时读到 0 说明极性反了或模块未接好。
 static void CmdIr(const char* arg) {
@@ -726,11 +715,16 @@ static void CmdIr(const char* arg) {
     }
     const IrSensor::IrStatus st = ir->Status();
     const IrPassSnapshot& p = st.pass;
-    printf("红外避障: GPIO%d 遮挡=%s  最短有效遮挡 %lld µs  空隙合并窗口 %lld ms\n",
-           (int)IR_OBSTACLE_GPIO, IR_OBSTACLE_BLOCKED_LEVEL == 0 ? "低电平" : "高电平",
-           (long long)IR_MIN_BLOCK_US, (long long)(IR_GAP_MERGE_US / 1000));
+    printf("红外避障: GPIO%d 遮挡=%s  最短有效遮挡 %lld µs  空隙合并窗口 %lld ms", (int)IR_OBSTACLE_GPIO,
+           IR_OBSTACLE_BLOCKED_LEVEL == 0 ? "低电平" : "高电平", (long long)st.min_block_us,
+           (long long)(st.gap_merge_us / 1000));
+    if (st.min_block_us != IR_MIN_BLOCK_US || st.gap_merge_us != IR_GAP_MERGE_US) {
+        printf("（已自定义；出厂 %d µs / %d ms，网页「红外计数」或 PUT /api/ir 可改）", (int)IR_MIN_BLOCK_US,
+               (int)(IR_GAP_MERGE_US / 1000));
+    }
+    printf("\n");
     printf("  当前电平=%d（%s）  状态=%s  任务栈余量=%u B\n", st.raw_level,
-           st.raw_level == IR_OBSTACLE_BLOCKED_LEVEL ? "遮挡中" : "畅通", StateNameIr(p.state),
+           st.raw_level == IR_OBSTACLE_BLOCKED_LEVEL ? "遮挡中" : "畅通", IrStateName(p.state),
            st.stack_high_water);
     printf("  计数器=%lld  已结束经过=%lld  最短经过 %lld.%01lld ms  最长经过 %lld.%01lld ms\n",
            (long long)p.count, (long long)p.passes_ended, (long long)(p.shortest_pass_us / 1000),
@@ -807,6 +801,14 @@ static void CmdIrSim(const char* arg) {
                (long long)pre.edge_rate);
     }
     // 自检区间：暂停真实中断 + 状态机从"畅通"起步 → 即使输入脚有噪声，结果也是确定的
+    // 自检**按出厂参数**运行：下面的期望值表是按默认参数算的，不能随用户调参漂移；结束后还原
+    const IrPassParams saved = ir->Params();
+    const bool custom =
+        saved.min_block_us != IR_MIN_BLOCK_US || saved.gap_merge_us != IR_GAP_MERGE_US;
+    if (custom && ir->ApplyParams(IR_MIN_BLOCK_US, IR_GAP_MERGE_US)) {
+        printf("  （自检按出厂参数运行，结束后还原你的设置 %lld µs / %lld ms）\n",
+               (long long)saved.min_block_us, (long long)(saved.gap_merge_us / 1000));
+    }
     if (!ir->BeginInjection()) {
         printf("  注入失败（模块未就绪）\n");
         return;
@@ -841,6 +843,7 @@ static void CmdIrSim(const char* arg) {
     printf("  期望 计数 +%d / 空隙 %d / 毛刺 +%d   实际 计数 +%lld / 空隙 %d / 毛刺 +%lld   %s\n",
            w->expect_count, w->expect_gaps, w->expect_glitches, (long long)dc, after.pass.last_gaps,
            (long long)dg, ok ? "✓" : "✗（看上方 IrPass 日志；ir debug on 看明细）");
+    if (custom) (void)ir->ApplyParams(saved.min_block_us, saved.gap_merge_us);
     ir->EndInjection();
 }
 

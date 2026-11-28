@@ -10,6 +10,10 @@
 
 #define TAG "Settings"
 
+// 红外计数参数的出厂默认只认 board_common.h 一处：字段表/成员初值若与它漂移，这里编译不过
+static_assert(IR_MIN_BLOCK_US == 1000 && IR_GAP_MERGE_US == 1000000,
+              "Settings 里红外参数默认值须与 board_common.h 的 IR_MIN_BLOCK_US / IR_GAP_MERGE_US 一致");
+
 Settings& Settings::GetInstance() {
     static Settings instance;
     return instance;
@@ -74,6 +78,8 @@ static const std::vector<IntField>& IntFields() {
         {"ip_mode",          &Settings::ip_mode_,          0},   // 0=DHCP / 1=静态 IP（学习 artnet）
         {"net_rst_cnt",    &Settings::net_reset_count_,  0},
         {"eth_dhcp",         &Settings::eth_dhcp_,          1},   // 以太网 1=DHCP / 0=静态（S3-ETH 板型）
+        {"ir_min_blk_us",    &Settings::ir_min_block_us_,   1000},      // 红外最短有效遮挡（µs）
+        {"ir_gap_mrg_us",    &Settings::ir_gap_merge_us_,   1000000},   // 红外空隙合并窗口（µs）
     };
     return kFields;
 }

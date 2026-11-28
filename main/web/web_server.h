@@ -55,6 +55,10 @@ private:
     // 以太网（S3-ETH 板型）：状态 / DHCP 与静态 IP（无以太网的板 GET 回 enabled:false，POST 400）
     static esp_err_t EthGetHandler(httpd_req_t* req);
     static esp_err_t EthPostHandler(httpd_req_t* req);
+    // 红外计数：GET 参数+实时状态 / PUT 时间参数（校验失败 400 不落库）/ POST 计数清零
+    static esp_err_t IrGetHandler(httpd_req_t* req);
+    static esp_err_t IrPutHandler(httpd_req_t* req);
+    static esp_err_t IrResetHandler(httpd_req_t* req);
 
     // ---- 奖池/页数/标定 ----
     static esp_err_t PrizesGetHandler(httpd_req_t* req);

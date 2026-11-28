@@ -127,6 +127,12 @@ public:
     void set_eth_mask(const std::string& v) { eth_mask_ = v; }
     const std::string& eth_gw() const { return eth_gw_; }
     void set_eth_gw(const std::string& v) { eth_gw_ = v; }
+    // 红外计数时间参数（µs；设计 specs/2026-11-28-ir-params-ui.md §2）。运行期由 IrSensor 读取并过
+    // IrParamsCheck；范围/关系校验在写入侧（HTTP/串口），Settings 只存。不属于网络配置：恢复默认不碰。
+    int ir_min_block_us() const { return ir_min_block_us_; }
+    void set_ir_min_block_us(int v) { ir_min_block_us_ = v; }
+    int ir_gap_merge_us() const { return ir_gap_merge_us_; }
+    void set_ir_gap_merge_us(int v) { ir_gap_merge_us_ = v; }
     const std::string& receipt_tmpl() const { return receipt_tmpl_; }
     void set_receipt_tmpl(const std::string& v) { receipt_tmpl_ = v; }
     const std::string& tmpl_canvas() const { return tmpl_canvas_; }
@@ -236,6 +242,10 @@ private:
     int64_t net_reset_epoch_ = 0; // 上次复位时间（epoch 秒）
     // ---- 以太网（S3-ETH 板型，W5500；WiFi 板型保留字段但不生效）----
     int eth_dhcp_ = 1;            // 1=DHCP / 0=静态 IP
+    // ---- 红外计数时间参数（µs）；默认值须与 board_common.h 的 IR_MIN_BLOCK_US / IR_GAP_MERGE_US 一致
+    //      （settings.cc 有 static_assert 锁死；这里不 include 板级头，保持 Settings 与硬件无关）----
+    int ir_min_block_us_ = 1000;
+    int ir_gap_merge_us_ = 1000000;
 
     // ---- 字符串字段 ----
     std::string prize_pool_;            // JSON（设计 §7.2）

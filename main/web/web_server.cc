@@ -54,7 +54,8 @@ static constexpr int kSyncTimeoutMs = 2000;
 // 所有页面 404 Nothing matches the given URI"，而 API 全部正常 —— 极易误判成 SPIFFS 坏了。
 // 本次因新增 3 条 /api/adjust 路由，把 31+2=33 顶破了原来是 32 的上限。
 // 对策：① 留足余量；② 编译期 static_assert（见 Start() 内），让超限在编译期就暴露。
-static constexpr size_t kMaxUriHandlers = 64;   // 2026-10-26 素材库/页面内容/自定义音效
+// 2026-10-26 素材库/页面内容/自定义音效 → 64；2026-11-28 红外计数 3 条（62+3=65 顶破 64）→ 80
+static constexpr size_t kMaxUriHandlers = 80;
 
 // httpd 任务名：IDF 6.1 在 esp_http_server/src/httpd_main.c 里**写死**为 "httpd"
 // （httpd_config_t 没有任务名字段）。IDF 没有"取 httpd 任务句柄"的公开 API，
@@ -1538,6 +1539,113 @@ esp_err_t WebServer::EthPostHandler(httpd_req_t* req) {
     return SendJson(req, JsonDump(out));
 }
 
+// ============================ 红外计数（设计 specs/2026-11-28-ir-params-ui.md §4）============================
+// GET /api/ir —— 参数（当前生效 + 出厂）与实时状态；模块未就绪 ready:false（页面据此提示）
+esp_err_t WebServer::IrGetHandler(httpd_req_t* req) {
+    const IrSensor* ir = Application::GetInstance().ir_sensor();
+    const IrSensor::IrStatus st = ir ? ir->Status() : IrSensor::IrStatus{};
+    const IrPassSnapshot& p = st.pass;
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddBoolToObject(root, "ready", st.ready);
+    cJSON_AddNumberToObject(root, "pin", st.pin);
+    cJSON_AddNumberToObject(root, "blocked_level", st.blocked_level);
+    cJSON_AddNumberToObject(root, "min_block_us", (double)st.min_block_us);
+    cJSON_AddNumberToObject(root, "gap_merge_us", (double)st.gap_merge_us);
+    cJSON* defs = cJSON_AddObjectToObject(root, "defaults");
+    cJSON_AddNumberToObject(defs, "min_block_us", (double)IrSensor::kDefaults.min_block_us);
+    cJSON_AddNumberToObject(defs, "gap_merge_us", (double)IrSensor::kDefaults.gap_merge_us);
+    cJSON_AddNumberToObject(root, "min_block_max_us", (double)kIrMinBlockMaxUs);
+    cJSON_AddNumberToObject(root, "gap_merge_min_us", (double)kIrGapMergeMinUs);
+    cJSON_AddNumberToObject(root, "gap_merge_max_us", (double)kIrGapMergeMaxUs);
+
+    cJSON* s = cJSON_AddObjectToObject(root, "status");
+    cJSON_AddNumberToObject(s, "count", (double)p.count);
+    cJSON_AddNumberToObject(s, "passes_ended", (double)p.passes_ended);
+    cJSON_AddStringToObject(s, "state", IrStateName(p.state));
+    cJSON_AddBoolToObject(s, "level_blocked", p.level_blocked);
+    cJSON_AddNumberToObject(s, "raw_level", st.raw_level);
+    cJSON_AddNumberToObject(s, "edge_rate", (double)st.edge_rate);
+    cJSON_AddBoolToObject(s, "noisy", st.noisy);
+    cJSON_AddNumberToObject(s, "storms", (double)st.storms);
+    cJSON_AddNumberToObject(s, "glitches", (double)p.glitches);
+    // 时长一律毫秒（浮点）；开始时刻为开机秒
+    cJSON_AddNumberToObject(s, "last_start_s", p.last_start_us >= 0 ? (double)p.last_start_us / 1e6 : -1);
+    cJSON_AddNumberToObject(s, "last_duration_ms", (double)p.last_duration_us / 1000.0);
+    cJSON_AddNumberToObject(s, "last_blocked_ms", (double)p.last_blocked_us / 1000.0);
+    cJSON_AddNumberToObject(s, "last_max_gap_ms", (double)p.last_max_gap_us / 1000.0);
+    cJSON_AddNumberToObject(s, "last_gaps", p.last_gaps);
+    cJSON_AddNumberToObject(s, "shortest_pass_ms", (double)p.shortest_pass_us / 1000.0);
+    cJSON_AddNumberToObject(s, "longest_pass_ms", (double)p.longest_pass_us / 1000.0);
+    return SendJson(req, JsonDump(root));
+}
+
+// PUT /api/ir —— {"min_block_us"?, "gap_merge_us"?}（整数，微秒；缺省项沿用当前值）
+// 纯函数校验在 HTTP 任务内（失败 400 且不落库）；通过才进主线程写 Settings + SaveSync，再立即生效。
+esp_err_t WebServer::IrPutHandler(httpd_req_t* req) {
+    const std::string body = ReadBody(req);
+    cJSON* root = cJSON_Parse(body.empty() ? "{}" : body.c_str());
+    if (root == nullptr) return SendError(req, "JSON 解析失败");
+    cJSON* jm = cJSON_GetObjectItem(root, "min_block_us");
+    cJSON* jg = cJSON_GetObjectItem(root, "gap_merge_us");
+    auto is_int = [](cJSON* j) {
+        return cJSON_IsNumber(j) && j->valuedouble == static_cast<double>(static_cast<int64_t>(j->valuedouble));
+    };
+    if ((jm != nullptr && !is_int(jm)) || (jg != nullptr && !is_int(jg))) {
+        cJSON_Delete(root);
+        return SendError(req, "min_block_us / gap_merge_us 必须是整数（微秒）");
+    }
+    if (jm == nullptr && jg == nullptr) {
+        cJSON_Delete(root);
+        return SendError(req, "需要 min_block_us 或 gap_merge_us（整数，微秒）");
+    }
+    // 缺省项沿用当前值：优先驱动里实际生效的，其次 Settings（模块未就绪时）
+    const auto& settings = Settings::GetInstance();
+    int64_t cur_min = settings.ir_min_block_us(), cur_gap = settings.ir_gap_merge_us();
+    if (const IrSensor* ir = Application::GetInstance().ir_sensor(); ir != nullptr && ir->ready()) {
+        const IrPassParams cur = ir->Params();
+        cur_min = cur.min_block_us;
+        cur_gap = cur.gap_merge_us;
+    }
+    const int64_t min = jm ? static_cast<int64_t>(jm->valuedouble) : cur_min;
+    const int64_t gap = jg ? static_cast<int64_t>(jg->valuedouble) : cur_gap;
+    cJSON_Delete(root);
+    const IrParamIssue issue = IrParamsCheck(min, gap);
+    if (issue != IrParamIssue::kOk) return SendError(req, IrParamIssueText(issue), 400);
+
+    struct Ctx {
+        bool ok = false;
+    };
+    auto ctx = std::make_shared<Ctx>();
+    MainSync([ctx, min, gap]() -> std::string {
+        auto& s = Settings::GetInstance();
+        s.set_ir_min_block_us(static_cast<int>(min));
+        s.set_ir_gap_merge_us(static_cast<int>(gap));
+        ctx->ok = s.SaveSync();
+        return "ok";
+    });
+    // 保存失败（NVS 写不进）不算成功：内存值已改但不持久，明确告诉调用方
+    if (!ctx->ok) return SendError(req, "写入 NVS 失败：参数未保存", 500);
+    bool applied = false;
+    if (IrSensor* ir = Application::GetInstance().ir_sensor(); ir != nullptr && ir->ready()) {
+        applied = ir->ApplyParams(min, gap);   // 线程安全；任务下一次算到期即用新窗口
+    }
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddBoolToObject(out, "ok", true);
+    cJSON_AddNumberToObject(out, "min_block_us", (double)min);
+    cJSON_AddNumberToObject(out, "gap_merge_us", (double)gap);
+    cJSON_AddBoolToObject(out, "applied", applied);   // false = 模块未就绪，仅保存，下次启动生效
+    return SendJson(req, JsonDump(out));
+}
+
+// POST /api/ir/reset —— 计数与统计清零（不打断进行中的经过）
+esp_err_t WebServer::IrResetHandler(httpd_req_t* req) {
+    IrSensor* ir = Application::GetInstance().ir_sensor();
+    if (ir == nullptr || !ir->ready()) return SendError(req, "红外避障模块未就绪", 503);
+    ir->ResetCounter();
+    return SendJson(req, "{\"ok\":true,\"status\":\"reset\"}");
+}
+
 esp_err_t WebServer::WifiDeleteHandler(httpd_req_t* req) {
     // 语义（fail-safe）：body {"index":n} 删除单个；body {"all":true} 才清空全部。
     // 空 body / 无 index 一律**不做任何删除** —— 避免一次误请求把网络配置清光
@@ -1878,6 +1986,9 @@ bool WebServer::Start() {
         {"/api/wifi/promote", HTTP_POST, WifiPromoteHandler, nullptr},
         {"/api/eth", HTTP_GET, EthGetHandler, nullptr},
         {"/api/eth", HTTP_POST, EthPostHandler, nullptr},
+        {"/api/ir", HTTP_GET, IrGetHandler, nullptr},
+        {"/api/ir", HTTP_PUT, IrPutHandler, nullptr},
+        {"/api/ir/reset", HTTP_POST, IrResetHandler, nullptr},
         {"/api/prizes", HTTP_GET, PrizesGetHandler, nullptr},
         {"/api/prizes", HTTP_PUT, PrizesPutHandler, nullptr},
         {"/api/prizes/reset-stock", HTTP_POST, PrizesResetStockHandler, nullptr},

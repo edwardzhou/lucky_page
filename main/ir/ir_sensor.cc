@@ -67,7 +67,7 @@ bool IrSensor::LevelBlocked() const {
 // ============================================================================
 // 启动 / 回收
 // ============================================================================
-bool IrSensor::Start() {
+bool IrSensor::Start(const IrPassParams& params) {
     if (ready_.load()) return true;
 
     // 输入 + 内部上拉：模块是推挽输出时上拉无影响；模块未接/断线时引脚恒为高 = 畅通，
@@ -109,6 +109,15 @@ bool IrSensor::Start() {
         return false;
     }
     counter_.SetEventCallback([this](const IrPassEvent& ev) { Log(ev); });
+    // 初始参数：Settings 里可能是继承自别的固件/手改的坏值 → 再校验一次，非法回落板级默认
+    if (IrParamsCheck(params.min_block_us, params.gap_merge_us) == IrParamIssue::kOk) {
+        counter_.SetParams(params.min_block_us, params.gap_merge_us);
+    } else if (params.min_block_us != counter_.min_block_us() ||
+               params.gap_merge_us != counter_.gap_merge_us()) {
+        ESP_LOGW(TAG, "保存的红外参数非法（最短遮挡 %lld µs / 窗口 %lld µs：%s），回落板级默认",
+                 (long long)params.min_block_us, (long long)params.gap_merge_us,
+                 IrParamIssueText(IrParamsCheck(params.min_block_us, params.gap_merge_us)));
+    }
 
     // 先起任务再挂中断：队列里的事件永远有消费者
     if (xTaskCreate(&IrSensor::TaskEntry, "ir_pass", kTaskStack, this, kTaskPrio, &task_) != pdPASS) {
@@ -134,7 +143,7 @@ bool IrSensor::Start() {
              "红外避障模块就绪：GPIO%d，遮挡=%s，最短有效遮挡 %lld µs，空隙合并窗口 %lld ms，"
              "当前电平=%d（%s）",
              (int)IR_OBSTACLE_GPIO, IR_OBSTACLE_BLOCKED_LEVEL == 0 ? "低电平" : "高电平",
-             (long long)IR_MIN_BLOCK_US, (long long)(IR_GAP_MERGE_US / 1000),
+             (long long)counter_.min_block_us(), (long long)(counter_.gap_merge_us() / 1000),
              gpio_get_level(IR_OBSTACLE_GPIO), blocked_at_boot ? "被遮挡" : "畅通");
     if (blocked_at_boot) {
         ESP_LOGW(TAG, "开机时光束已被遮挡：等它恢复畅通，这一次不计（序号 0）");
@@ -355,6 +364,8 @@ void IrSensor::Log(const IrPassEvent& ev) {
 IrSensor::IrStatus IrSensor::Status() const {
     IrStatus st;
     st.ready = ready_.load();
+    st.pin = IR_OBSTACLE_GPIO;
+    st.blocked_level = IR_OBSTACLE_BLOCKED_LEVEL;
     st.raw_edges = raw_edges_.load();
     st.edge_rate = edge_rate_.load();
     st.noisy = noisy_.load();
@@ -363,6 +374,8 @@ IrSensor::IrStatus IrSensor::Status() const {
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
         st.pass = counter_.Snapshot();
+        st.min_block_us = counter_.min_block_us();
+        st.gap_merge_us = counter_.gap_merge_us();
         xSemaphoreGive(mutex_);
     }
     if (st.ready) st.raw_level = gpio_get_level(IR_OBSTACLE_GPIO);
@@ -378,6 +391,29 @@ void IrSensor::ResetCounter() {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     counter_.Reset();
     xSemaphoreGive(mutex_);
+}
+
+bool IrSensor::ApplyParams(int64_t min_block_us, int64_t gap_merge_us) {
+    if (mutex_ == nullptr) return false;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ok = counter_.SetParams(min_block_us, gap_merge_us);
+    xSemaphoreGive(mutex_);
+    if (ok) {
+        // 任务下一次算到期时刻就按新窗口；进行中的经过自然按新窗口收尾
+        ESP_LOGI(TAG, "红外参数已更新：最短有效遮挡 %lld µs，空隙合并窗口 %lld ms",
+                 (long long)min_block_us, (long long)(gap_merge_us / 1000));
+    }
+    return ok;
+}
+
+IrPassParams IrSensor::Params() const {
+    IrPassParams p;
+    if (mutex_ == nullptr) return p;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    p.min_block_us = counter_.min_block_us();
+    p.gap_merge_us = counter_.gap_merge_us();
+    xSemaphoreGive(mutex_);
+    return p;
 }
 
 bool IrSensor::InjectLevel(bool blocked) {

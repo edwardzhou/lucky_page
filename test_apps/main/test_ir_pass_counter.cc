@@ -394,3 +394,70 @@ TEST(IrPassCounter, WorksWithoutCallback) {
     EXPECT_EQ(1, c.Snapshot().count);
     EXPECT_EQ(static_cast<int>(IrPassState::kIdle), static_cast<int>(c.Snapshot().state));
 }
+
+// ============================================================================
+// 参数可配置（设计 specs/2026-11-28-ir-params-ui.md §1）
+// ============================================================================
+TEST(IrPassCounter, ParamCheckBounds) {
+    // 闭区间边界
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kOk), static_cast<int>(IrParamsCheck(0, 100000)));
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kOk), static_cast<int>(IrParamsCheck(100000, 10000000)));
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kOk), static_cast<int>(IrParamsCheck(1000, 1000000)));
+    // 范围：先查 min_block，再查 gap_merge
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kMinBlockRange), static_cast<int>(IrParamsCheck(-1, 1000000)));
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kMinBlockRange), static_cast<int>(IrParamsCheck(100001, 1000000)));
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kGapRange), static_cast<int>(IrParamsCheck(1000, 99999)));
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kGapRange), static_cast<int>(IrParamsCheck(1000, 10000001)));
+    // 关系：min 必须 < gap（相等也不行：否则"确认"永远晚于"结束"）。
+    // 两者都在范围内时，唯一能违反关系的点就是上边界相等（min 上限 == gap 下限 == 100 ms）
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kMinNotLess), static_cast<int>(IrParamsCheck(100000, 100000)));
+    // 范围先于关系：gap 本身越界时先报范围（哪怕 min 也 ≥ gap）
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kGapRange), static_cast<int>(IrParamsCheck(2000, 1000)));
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kGapRange), static_cast<int>(IrParamsCheck(5000, 3000)));
+    EXPECT_EQ(static_cast<int>(IrParamIssue::kMinBlockRange), static_cast<int>(IrParamsCheck(-1, 10)));
+    // 文本非空
+    for (int i = 0; i <= static_cast<int>(IrParamIssue::kMinNotLess); ++i) {
+        const char* t = IrParamIssueText(static_cast<IrParamIssue>(i));
+        EXPECT_TRUE(t != nullptr && t[0] != '\0');
+    }
+    for (int i = 0; i <= static_cast<int>(IrPassState::kClearing); ++i) {
+        const char* t = IrStateName(static_cast<IrPassState>(i));
+        EXPECT_TRUE(t != nullptr && t[0] != '\0');
+    }
+}
+
+TEST(IrPassCounter, SetParamsAppliesImmediately) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    EXPECT_EQ(kMinBlock, c.min_block_us());
+    EXPECT_EQ(kGapMerge, c.gap_merge_us());
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnTick(kMinBlock);                 // Start#1
+    c.OnEdge(5 * kMs, false);            // Clearing
+    EXPECT_EQ(5 * kMs + kGapMerge, c.NextDeadlineUs());
+    // 窗口改成 300 ms：进行中的经过按新窗口结束
+    EXPECT_TRUE(c.SetParams(kMinBlock, 300 * kMs));
+    EXPECT_EQ(300 * kMs, c.gap_merge_us());
+    EXPECT_EQ(5 * kMs + 300 * kMs, c.NextDeadlineUs());
+    c.OnTick(5 * kMs + 300 * kMs);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(1, c.Snapshot().passes_ended);
+    EXPECT_EQ(static_cast<int>(IrPassState::kIdle), static_cast<int>(c.Snapshot().state));
+    // 最短有效遮挡改成 200 µs：0.5 ms 的脉冲从"毛刺"变成"真遮挡"
+    EXPECT_TRUE(c.SetParams(200, 300 * kMs));
+    EXPECT_EQ(200, c.min_block_us());
+    c.OnEdge(400 * kMs, true);
+    c.OnEdge(400 * kMs + 500, false);    // 500 µs ≥ 200 → Start#2
+    EXPECT_EQ(2, c.Snapshot().count);
+}
+
+TEST(IrPassCounter, SetParamsRejectsInvalidAndKeepsOld) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    EXPECT_FALSE(c.SetParams(kMinBlock, 3000));             // 窗口低于下限
+    EXPECT_FALSE(c.SetParams(-1, kGapMerge));               // 最短遮挡为负
+    EXPECT_FALSE(c.SetParams(2000000, 3000000));            // 最短遮挡超上限
+    EXPECT_FALSE(c.SetParams(300 * kMs, 300 * kMs));        // min == gap
+    EXPECT_FALSE(c.SetParams(400 * kMs, 300 * kMs));        // min > gap
+    EXPECT_EQ(kMinBlock, c.min_block_us());                 // 一个都没改成
+    EXPECT_EQ(kGapMerge, c.gap_merge_us());
+}

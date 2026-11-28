@@ -95,7 +95,7 @@ TTL 热敏打印机出票；Web 页面配置奖池/小票版式/Logo/标定/WiFi
 | DMX512 | UART1：**TX=G17 / RX=G18 / DE=G4** |
 | 抽奖按钮 | **GPIO8**（**active_low/按下=0**：内部上拉 + 按下接地）；**软件去抖 30 ms** + **触发限流 1000 ms**（`ButtonGate` 纯逻辑，8 项单测）；短按抽奖 / 长按打自检页（各自一个闸门）；串口 `btbtn` 自检 |
 | IR 接收 | GPIO3（预留，遥控接收从未实现；与下面的避障模块不是一回事） |
-| **红外避障模块（物体经过计数，2026-11-28）** | **GPIO18**（2026-11-28 试验改脚：初版 GPIO2 真机一开机就有 24~38 kHz 边沿风暴 → 用户要求改接；改回只需改 `IR_OBSTACLE_GPIO` 一个宏。S3-ETH 板取 **G48**，未真机验证），**遮挡 = 低电平**，内部上拉；**GPIO 双沿中断**打微秒时间戳（1 cm 物体 1 m 落下遮光仅 ≈2.3 ms，轮询会漏）；判定在纯逻辑 `IrPassCounter`：**最短有效遮挡 1 ms**（短于此=毛刺不计）+ **空隙合并窗口 1 s**（畅通 <1 s 又遮挡 = 同一物体；窗口 < 2 s 由断言锁死）；前沿计数、持续遮挡不限时、结束判定不依赖 tick 准时；开机时光束已被挡 → 不计（序号 0）。16 项单测；串口 `ir` / `irsim <波形>`（8 种自检，自检期间暂停真实中断）。**输入脚悬浮/模块未供电/比较器振荡**会表现为边沿率数万/s → 有风暴保护（关该脚中断 20~200 ms 退避）+ ⚠ 诊断；此状态下计数不可信，先查接线（评审 46）。**G18 与 DMX512 RX 共脚的依据**：本固件 DMX 纯发送，`uart_set_pin` 对 RX 传 `UART_PIN_NO_CHANGE`、从不读；DE=G4 恒高 → 485 的 RO 高阻；⚠ 接了"自动换向"485 模块时 RO 被推挽驱动会与模块 OUT 对冲（现象：`ir` 恒"畅通"） |
+| **红外避障模块（物体经过计数，2026-11-28）** | **GPIO18**（初版 GPIO2 一开机就有 24~38 kHz 边沿风暴 → 用户要求改接；改回只改 `IR_OBSTACLE_GPIO`；S3-ETH 取 G48 未验），**遮挡=低**，内部上拉；**GPIO 双沿中断**打 µs 时间戳（1 cm 物体 1 m 落下遮光仅 ≈2.3 ms，轮询会漏）；纯逻辑 `IrPassCounter`：**最短有效遮挡**（出厂 1 ms，短于此=毛刺）+ **空隙合并窗口**（出厂 1 s，畅通不足又遮挡=同一物体），前沿计数、持续遮挡不限时、开机已遮挡不计数；两参数**网页「红外计数」tab / `PUT /api/ir` 可配**（0~100 ms / 100 ms~10 s，min<gap，落 NVS 立即生效，评审 47）。输入悬浮/未供电/比较器振荡 → 边沿率数万/s：风暴保护（关脚中断 20~200 ms）+ ⚠ 诊断，此时计数不可信。与 DMX RX 共脚依据：DMX 纯发送、RX 从未分配、DE 恒高 → 485 RO 高阻（"自动换向"模块的 RO 会推挽对冲）；串口 `ir`/`irsim`（评审 46） |
 | **恢复默认配置按钮** | **GPIO5**（上拉输入、**按下为低**、**长按 5 秒**）→ 复位**网络**配置：热点名/密码(=12345678)/已保存网络/IP=DHCP；**开机 30 s 内忽略**；奖池/模板/标定**不动** |
 | **禁用引脚** | **G43/G44**（板上 TX0/RX0，接 USB-UART 桥）、**G19/G20**（USB D±） |
 | 默认机械参数 | 30 页、`step_speed=60`、`min_page_gap_dmx=8`、行程跨度 0..255 |
@@ -161,7 +161,7 @@ TTL 热敏打印机出票；Web 页面配置奖池/小票版式/Logo/标定/WiFi
 | **TF 与 W5500 不能共用 SPI 主机** | 两者引脚不同（4~7 vs 9~14），SD 必须 SPI3、W5500 SPI2；`static_assert(ETH_SPI_HOST != SD_SPI_HOST)` |
 | 网络行为 | 上电 WiFi APSTA 照旧 + 以太网；以太网拿到 IP → **默认路由**（HTTP/SNTP 走有线）；拔网线 → 回退 WiFi STA（已连接）或 AP；STA 拿到 IP 时仅在以太网不是主接口才接管。**回退时不要重复 set AP 为默认**（会把 AP 标成"手动默认"，阻断 STA 自动接管 —— 源项目真机踩过） |
 | IP 配置 | Settings `eth_dhcp`(1) / `eth_ip` / `eth_mask`(255.255.255.0) / `eth_gw`(空=自动算 `(ip&mask)\|1`)；静态 IP 走本项目严格校验（掩码连续、网关同网段）；**恢复按钮/`wifi resetnet` 一并回 DHCP** |
-| 接口 | `GET /api/eth`（`enabled/link_up/use_dhcp/ip/netmask/gw/static_*`，无以太网的板 `enabled:false`）、`POST /api/eth`（`{use_dhcp:true}` 或 `{use_dhcp:false,static_ip,static_netmask?,static_gw?}`；非法 → 400 不落库；真切静态 IP 可能掐断当前连接，属正常）。路由 58→60（+2 静态 = 62 ≤ 64） |
+| 接口 | `GET /api/eth`（`enabled/link_up/use_dhcp/ip/netmask/gw/static_*`，无以太网的板 `enabled:false`）、`POST /api/eth`（`{use_dhcp:true}` 或 `{use_dhcp:false,static_ip,static_netmask?,static_gw?}`；非法 → 400 不落库；真切静态 IP 可能掐断当前连接，属正常）。路由 58→60（+2 静态 = 62）；红外计数 +3 → **63 API + 2 静态 = 65，`kMaxUriHandlers` 64 → 80** |
 | 页面 | 网络页「以太网（有线）」卡：`enabled:false` 整卡隐藏（WiFi 板/演示模式看不到）；状态行 + 内联 DHCP/静态编辑，样式复用 STA IP 卡 |
 | 配网提示 | **有线已拿到 IP → 不弹**"未配置 WiFi"（与源项目不同：抽奖机走有线即可用；`NeedsNetSetup(…, eth_up)`） |
 | 串口 | `eth`（状态）/ `eth dhcp` / `eth ip <ip> [mask] [gw]`；`wifi` 状态末尾有以太网摘要；**`ethdbg`** 读 W5500 寄存器原始值 + G9~G14 的 GPIO 配置（链路一直断时先看它） |
@@ -209,15 +209,16 @@ main/
     bmp_canvas.{h,cc}       位图画布（图形模式的"文字压图"能力，含点阵字库解析）
     logo_store.{h,cc}       素材独立分区读写（CRC 校验 + 从 SPIFFS 一次性迁移）
     printer_logo.cc         LGO1 校验、GS v 0 分块
-  web/web_server.{h,cc}     58 个接口（含标定 `/api/adjust`、WiFi 进阶 `/api/wifi/ap|ip|
-                            disconnect|reconnect|scan`、配网 `/api/wifi/cancel|promote`）；
-                            `MainSync` 单层类型擦除投递主线程；`kMaxUriHandlers` 有 static_assert 护栏
+  web/web_server.{h,cc}     63 个接口（含标定 `/api/adjust`、WiFi 进阶 `/api/wifi/ap|ip|
+                            disconnect|reconnect|scan`、配网 `/api/wifi/cancel|promote`、红外计数 `GET/PUT /api/ir` +
+                            `POST /api/ir/reset`）；`MainSync` 单层类型擦除投递主线程；`kMaxUriHandlers`(80) 有 static_assert 护栏
   storage/sd_card.{h,cc}    SD 卡服务（SPI：MISO=G13/SCK=G14/MOSI=G21/CS=G47；
                             延迟挂载/3 次重试/失败降级；IDF esp_vfs_fat + FATFS）
   storage/sd_paths.{h,cc}   SD 路径/素材文件名纯函数（防穿越，可单测）
   page_mapping.{h,cc}       页码→DMX 基础映射（理论基准）
   page_adjust.{h,cc}        每页 int8 行程**偏移**（实际值 = clamp(基础+偏移, 0, 255)）
-  assets/spiffs_contents/   9 个页面（index/prizes/receipt/logo/calibrate/wifi/pages/sound/sdcard）
+  assets/spiffs_contents/   10 个页面（index/prizes/receipt/logo/calibrate/wifi/pages/sound/sdcard/**ir**）；
+                            ir.html 由 sound.html **机器派生**，ir.js 状态卡每秒轮询、参数框不覆盖编辑中的输入；demo.js 有 /api/ir mock
                             **UI v2「Lucky Studio」**（2026-10-26 起）：侧栏+顶栏+工作台
                             卡片布局，app.css 39KB 设计系统 + workspace/prizes/demo/
                             page-enhancements 四个脚本；demo.js 仅 ?demo=1 生效。
@@ -246,7 +247,7 @@ scripts/build.ps1 + build.cmd   Windows 构建（语义对齐 build.sh；自导�
 sdkconfig.defaults          默认板型（lucky 板）的 sdkconfig 默认值
 sdkconfig.defaults.eth      S3-ETH 变体叠加项（BOARD_TYPE_ETH + esp_eth SPI）
 scripts/wifi_connect_test.mjs          wifi-connect.js 纯逻辑单测（node，不需设备/浏览器）
-scripts/net_setup_prompt_test.mjs      配网提示模块单测 + 9 页接线断言（node）
+scripts/net_setup_prompt_test.mjs      配网提示 + 10 页接线/导航一致/页面身份断言（node）
 scripts/http_load_test.py     HTTP 并发压测（整页 18 路并发 + 单连接吞吐；只发 GET，不出纸）
 scripts/captive_portal_test.py  Captive Portal 探测路径 302 + DNS A/AAAA 应答 + 并发 DNS（真机）
 ```
@@ -454,21 +455,17 @@ scripts/captive_portal_test.py  Captive Portal 探测路径 302 + DNS A/AAAA 应
     ④ `powershell -File` 传数组参数会被粘成一个字符串 → `idf.py set-target,esp32s3` 失败且 CMake 已按 esp32 经典版配置
     （要删 `test_apps/build`、`test_apps/sdkconfig` 并 `git checkout test_apps/dependencies.lock`）；
     ⑤ 两个完整构建并行时 GCC 会偶发 `internal compiler error (RTL pass: ira)`，单独重跑即可，不是代码问题；
-     ⑥ `… | Tee-Object | Select-Object` 管道跑 `scripts\build` 时作业退出码可能是 1 而日志明明是 `Project build complete`
-     （stderr 被当成错误流的假象）—— 以日志、产物时间戳与两板型 `sdkconfig.h` 为准。
-     ⑦ 烧录报 `COMx busy` 时**先查是谁占着**（进程祖先链）：祖先为 Explorer 下 cmd/powershell 的是**用户自己开的 monitor**，
-     不能杀、只能请用户 Ctrl+] 退出；祖先为自己会话（DSH）的才是残留（`job_kill` 不一定杀得掉 idf_monitor 子树）。
-     ⑧ `appflash` 在分区表烧录这一步失败时 ninja **直接中止，app 根本不会重编**（二进制时间戳不变）——
-     烧录受阻时先单独 `build`，否则之后"烧成功"的其实是旧固件。
-38. **「中断 → 队列 → 任务」的状态机，到期 tick 只能在队列清空之后**（2026-11-28 红外计数，评审 46）。
-    真机自检抓到：清除沿还在队列里没处理，tick 却按"仍遮挡"把 0.2 ms 的抖动确认成 1.1 ms 的空隙。
-    修法：任务循环**先清空队列再算到期**；超时也不直接 tick，回循环顶部。通用原则：**"此刻仍为 X"的断言只有在
-    所有已知事件都消费完之后才成立**。
-39. **自检/注入必须与真实中断隔离，基线快照要在隔离之后取；给坏输入加"保护"要防它自己造事件**（同上）。
-    ① 输入脚有噪声时注入波形与真实沿混在同一队列，结果被污染；② 暂停中断的**置位与关中断之间有竞争窗口**
-    （退避回调在关中断之后又把中断打开）—— 置位后先等一拍再关，回调里开中断前再查一次；
-    ③ 风暴保护关中断前最后一个噪声沿留在"待确认"，关中断期间没有清除沿，1 ms 后 tick 确认 →
-    **每次风暴反而多一个假计数**（时长恰等于关中断时长）→ 关中断前补一个"畅通"收尾沿。
+     ⑥ `… | Tee-Object` 管道跑 `scripts\build` 时作业退出码可能为 1 而日志是 `Project build complete`（stderr 假象）—— 以日志/产物时间戳为准。
+     ⑦ `COMx busy` 先查占用者祖先链：Explorer 下 cmd 的是**用户自己的 monitor**，不能杀、请其 Ctrl+]；DSH 下的才是残留（`job_kill` 杀不净 idf_monitor 子树）。
+     ⑧ `appflash` 在分区表烧录失败时 ninja 直接中止，**app 不会重编**（时间戳不变）→ 烧录受阻先单独 `build`，否则"烧成功"的是旧固件。
+38. **「中断 → 队列 → 任务」的状态机，到期 tick 只能在队列清空之后**（评审 46）：清除沿还在队列里，tick 却按"仍遮挡"把 0.2 ms 抖动
+    确认成空隙 → 任务循环先清空队列再算到期，超时也回循环顶部。"此刻仍为 X"只在所有已知事件消费完后成立。
+39. **自检/注入要与真实中断隔离；给坏输入加"保护"要防它自己造事件**（评审 46）：① 注入与真实沿混队列 → `BeginInjection`
+    暂停中断；② 置位与关中断之间有竞争（退避回调在关中断后又打开）→ 置位后等一拍再关、回调开中断前再查；③ 风暴关中断前
+    最后一个噪声沿留在"待确认"、期间无清除沿 → 每次风暴多一个假计数（时长=关中断时长）→ 关中断前补"畅通"收尾沿；基线快照在隔离后取。
+40. **派生页面机器生成 + 核对页面身份**（评审 47）：手敲长单行 HTML 必与模板不一致；由模板定点替换生成后，**面包屑/`<title>`/
+    `data-page` 最易残留母页名**（真机截图抓到 ir.html 顶栏「音效」）。node 测试锁定：面包屑==h1、title 以 h1 开头、data-page==文件名；
+    新页面还要插 10 页导航（锚点恰 1 次）、demo.js mock、三个校验脚本的页面清单。
 
 
 ---
@@ -478,7 +475,7 @@ scripts/captive_portal_test.py  Captive Portal 探测路径 302 + DNS A/AAAA 应
 | 层级 | 命令 | 通过标准 |
 |---|---|---|
 | 编译 | `bash scripts/build.sh s3`（Linux/macOS）· `scripts\build s3 build`（Windows，见 §六）；S3-ETH 变体 `scripts\build s3-eth build` | `Project build complete` |
-| 片上单测 | `cd test_apps && idf.py -B build -p $PORT flash` + 读串口；Windows：`test_apps\run_tests_win.py COM10`（用 IDF venv 的 python） | **全 PASS / 0 FAIL**，且**单次启动无重启**；当前基线 **370**（= 评审 45 的 354 + 评审 46 的 16），数字不符必须停下核对 |
+| 片上单测 | `cd test_apps && idf.py -B build -p $PORT flash` + 读串口；Windows：`test_apps\run_tests_win.py COM10`（用 IDF venv 的 python） | **全 PASS / 0 FAIL**，且**单次启动无重启**；当前基线 **373**（= 评审 45 的 354 + 评审 46 的 16 + 评审 47 的 3），数字不符必须停下核对 |
 | HTTP 验收 | `python3 scripts/api_verify.py <设备IP>` | 全通过（含负例：坏 JSON→400、路径穿越→302）；**默认不出纸** |
 | 前端冒烟 | `python3 scripts/web_smoke.py <设备IP>` | 6 页面无 JS 异常 + 画布交互全通过 |
 | 前端纯逻辑 | `node scripts/wifi_connect_test.mjs && node scripts/net_setup_prompt_test.mjs` | 两份全 PASS（不需设备/浏览器；含页面接线断言） |
@@ -521,14 +518,16 @@ scripts\build s3 reconfigure             # 新增测试文件后必须跑（铁�
 #   Windows 片上单测：F:\Espressif\tools\python\v6.1\venv\Scripts\python.exe test_apps\run_tests_win.py COM10
 #     （自导出 v6.1 环境、自动 reconfigure、烧录后等串口重新枚举；必须用 IDF venv 的 python —— 要 pyserial；
 #      开机头几行会丢，"无重启"看 PASS 行总数=用例数 且 无重复用例名）
-#   `serial_cmd.py` 仍是 macOS 的；纪律见铁律 37；web_smoke.py 在 Windows 用 playwright + 系统 Edge（临时 venv，给 launch 注入 channel="msedge"）
+#   `serial_cmd.py` 仍是 macOS 的；纪律见铁律 37
+#   Windows 前端校验（评审 47）：临时 venv `pip install playwright`，用系统 Edge —— `set LUCKY_BROWSER_CHANNEL=msedge`
+#     再跑 scripts\mobile_layout_check.py（离线 10 页 113 项）/ scripts\web_smoke.py <IP>（真机）；LUCKY_SHOTS_DIR 改截图目录
 
 # 验收
 python3 scripts/api_verify.py 192.168.5.72 [--draw]
 python3 scripts/web_smoke.py 192.168.5.72
 python3 test_apps/run_tests.py           # 片上单测（端口可用 LUCKY_PORT 覆盖）
 node scripts/wifi_connect_test.mjs       # wifi-connect.js 文案纯逻辑（不需设备）
-node scripts/net_setup_prompt_test.mjs   # 配网提示模块 + 9 页接线（不需设备）
+node scripts/net_setup_prompt_test.mjs   # 配网提示 + 10 页接线/导航一致/页面身份断言（不需设备）
 python scripts/http_load_test.py 192.168.5.236        # HTTP 并发压测（18 路 × 2 轮 + 单连接吞吐；只发 GET）
 python scripts/captive_portal_test.py 192.168.5.236   # 探测路径 302 + DNS 应答 + 并发 DNS
 
@@ -566,8 +565,7 @@ httptest [GET|POST|PUT|DELETE] <path>   # 板内自测；断开后唯一通道
 - 边距/密度调整：改 `tools/gen_border.py` 参数重画；行位置在画布上拖
 - 纸尽探测使每张票 +约 0.4s（可接受；如需更快可只在连续多张后抽检）
 - `pdump` 只留尾部 1024B —— 需要看帧头大图时应借助"整帧字节数"日志或另加分段抓取
-- **红外避障模块已从 GPIO2 改接 GPIO18，待用户挪线后验证**（评审 46 + 附记）：GPIO2 上真机一开机就有 24~38 kHz
-  边沿（4~5 µs 窄低脉冲 + 每隔几十~几百 ms 一段 1~2 ms 低电平），`ir` 显示 ⚠ —— 该状态下真实物体会被当"空隙"吞掉、
-  计数不可信。改读 GPIO18 后的**空脚基线**是边沿率 3/s、无 ⚠（诊断本身没问题）。用户把 OUT 挪到 G18 后再读 `ir`：
-  边沿率仍 ≈ 0 → 噪声来自 G2 那一路的接线/串扰；风暴跟着模块过来 → 模块本身振荡（供电/灵敏度电位器/开漏需 10kΩ 上拉）。
-  G18 若接着"自动换向"485 模块的 RO 会对冲（`ir` 恒"畅通"）—— 必须是 DE/RE 短接的手动换向模块。
+- **红外避障输入仍在硬件侧排查**（评审 46/47）：初版 GPIO2 一开机就有 24~38 kHz 边沿风暴；用户改接 GPIO18 后
+  先是 1.2k/s + 风暴 409 次，最后一次读取 **156/s、风暴 0、无 ⚠** —— 已大幅改善但离"≈0"还差一点。
+  模块端（供电 / 灵敏度电位器 / OUT 开漏需 10kΩ 上拉到 3V3）调完后看网页「红外计数」状态卡或串口 `ir` 的边沿率归零，
+  再做真实落体验证。G18 若接着"自动换向"485 模块的 RO 会对冲（`ir` 恒"畅通"）—— 必须是 DE/RE 短接的手动换向模块。

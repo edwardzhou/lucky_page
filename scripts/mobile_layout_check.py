@@ -16,17 +16,25 @@
 """
 import asyncio
 import http.server
+import os
 import pathlib
 import socketserver
 import sys
+import tempfile
 import threading
 
 from playwright.async_api import async_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "main" / "assets" / "spiffs_contents"
 PORT = 8898
-PAGES = ["index", "prizes", "receipt", "pages", "logo", "calibrate", "wifi", "sound", "sdcard"]
-SHOTS = pathlib.Path("/tmp/lucky-mobile-v2")
+PAGES = ["index", "prizes", "receipt", "pages", "logo", "calibrate", "wifi", "sound", "sdcard", "ir"]
+# 截图目录：POSIX 沿用 /tmp；Windows 下 /tmp 会落到当前盘根目录（常无权限）→ 用系统临时目录；可用环境变量覆盖
+SHOTS = pathlib.Path(os.environ.get("LUCKY_SHOTS_DIR") or
+                      ("/tmp/lucky-mobile-v2" if os.name != "nt"
+                       else os.path.join(tempfile.gettempdir(), "lucky-mobile-v2")))
+# 浏览器通道：Windows 上没有 playwright 自带的 chromium 时，用系统 Edge：
+#   set LUCKY_BROWSER_CHANNEL=msedge
+LAUNCH_KW = ({"channel": os.environ["LUCKY_BROWSER_CHANNEL"]} if os.environ.get("LUCKY_BROWSER_CHANNEL") else {})
 
 passed, failed = [], []
 
@@ -73,7 +81,7 @@ async def main():
     httpd = serve()
     base = f"http://127.0.0.1:{PORT}"
     async with async_playwright() as p:
-        browser = await p.chromium.launch()
+        browser = await p.chromium.launch(**LAUNCH_KW)
 
         # ---------------- 移动端 ----------------
         ctx = await browser.new_context(
