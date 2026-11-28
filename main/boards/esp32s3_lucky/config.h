@@ -16,8 +16,6 @@
 #define DMX512_TX_PIN        GPIO_NUM_17
 #define DMX512_RX_PIN        GPIO_NUM_18
 #define DMX512_DE_PIN        GPIO_NUM_4   // TTL485 DE/RE 方向控制
-#define DMX512_CHANNEL_COUNT 512
-#define DMX512_UART_COUNT    1            // 单路纯输出
 
 // ===== TTL 热敏打印机（UART2） =====
 // 接线（用户实测提供，2026-09-29 变更）：
@@ -38,7 +36,6 @@
 #define PRINTER_TX_PIN       GPIO_NUM_9
 #define PRINTER_RX_PIN       GPIO_NUM_10
 #define PRINTER_FLOW_PIN     GPIO_NUM_11   // 打印机 CTS
-#define PRINTER_BAUDRATE     115200
 
 // D18 编译期断言：禁占用 USB-UART 桥脚与 USB D±，且 TX/RX 不可同脚
 static_assert(PRINTER_TX_PIN != GPIO_NUM_43 && PRINTER_TX_PIN != GPIO_NUM_44,
@@ -54,15 +51,6 @@ static_assert(PRINTER_TX_PIN != PRINTER_RX_PIN, "打印机 TX/RX 不能同脚");
 // ===== 抽奖按钮（**低电平触发**：内部上拉 + 按下接地）=====
 // 用户确认接线为低电平触发；早期注释写的 active_high 是错的（已更正）。
 #define BUTTON_MODULE_GPIO           GPIO_NUM_8
-#define BUTTON_MODULE_ACTIVE_LEVEL   0      // 0 = 按下为低（上拉/接地）
-#define BUTTON_MODULE_DEBOUNCE_MS    30     // 软件去抖窗口：窗口内的抖动全部吞掉
-#define BUTTON_MODULE_COOLDOWN_MS    1000   // 触发限流：**1 秒内只接受一次**（用户要求）
-
-static_assert(BUTTON_MODULE_ACTIVE_LEVEL == 0 || BUTTON_MODULE_ACTIVE_LEVEL == 1,
-              "按钮触发电平只能是 0 或 1");
-static_assert(BUTTON_MODULE_DEBOUNCE_MS >= 1 && BUTTON_MODULE_DEBOUNCE_MS < BUTTON_MODULE_COOLDOWN_MS,
-              "去抖窗口必须 ≥1ms 且小于限流间隔");
-static_assert(BUTTON_MODULE_COOLDOWN_MS == 1000, "抽奖按钮限流按需求固定为 1 秒");
 
 // ===== 红外接收（保留，RMT） =====
 #define IR_RECEIVER_GPIO     GPIO_NUM_3
@@ -73,10 +61,7 @@ static_assert(BUTTON_MODULE_COOLDOWN_MS == 1000, "抽奖按钮限流按需求固
 // （N16R8 的 Flash/PSRAM 占 26..37）。
 // ⚠ 曾考虑 GPIO4，但它已是 DMX512 的 DE（发送使能）—— 不可复用。
 #define RESET_BUTTON_GPIO      GPIO_NUM_5
-#define RESET_BUTTON_LONG_MS   5000
-// 开机守卫：复位会清掉已保存 WiFi 凭据，代价高 → 开机后这段时间内忽略该按键
-// （防止上电瞬间电平不稳被驱动判定为"持续按住"而误清配置）
-#define RESET_BUTTON_BOOT_GUARD_MS  30000
+// 长按阈值 / 开机守卫在 board_common.h
 
 static_assert(RESET_BUTTON_GPIO != BUTTON_MODULE_GPIO, "恢复按钮不能与抽奖按钮同脚");
 static_assert(RESET_BUTTON_GPIO != IR_RECEIVER_GPIO, "恢复按钮不能与红外接收同脚");
@@ -88,7 +73,6 @@ static_assert(RESET_BUTTON_GPIO != GPIO_NUM_19 && RESET_BUTTON_GPIO != GPIO_NUM_
               "恢复按钮禁止占用 G19/G20（USB D-/D+）");
 static_assert(RESET_BUTTON_GPIO != GPIO_NUM_43 && RESET_BUTTON_GPIO != GPIO_NUM_44,
               "恢复按钮禁止占用 G43/G44（板载 USB-UART 桥）");
-static_assert(RESET_BUTTON_LONG_MS == 5000, "恢复按钮长按阈值按需求固定为 5 秒");
 
 // （SD 卡引脚块已删除：lucky-page 从未实现 SD，logo/奖池走 SPIFFS；
 //   且原 10/11/9/12 与现在的打印机 9/10/11 冲突）
@@ -101,7 +85,6 @@ static_assert(RESET_BUTTON_LONG_MS == 5000, "恢复按钮长按阈值按需求�
 #define SPEAKER_I2S_BCLK_PIN   GPIO_NUM_15
 #define SPEAKER_I2S_LRCK_PIN   GPIO_NUM_16
 #define SPEAKER_I2S_DOUT_PIN   GPIO_NUM_7
-#define SPEAKER_SAMPLE_RATE    24000
 
 // 喇叭三脚冲突护栏（新增功能脚必须核对全表，规则见 §1.5/§1.7）
 #define SPEAKER_PINS_OK(p) \
@@ -116,8 +99,6 @@ static_assert(SPEAKER_I2S_BCLK_PIN != SPEAKER_I2S_LRCK_PIN &&
               SPEAKER_I2S_BCLK_PIN != SPEAKER_I2S_DOUT_PIN &&
               SPEAKER_I2S_LRCK_PIN != SPEAKER_I2S_DOUT_PIN,
               "喇叭三个 I2S 脚不能互相同脚");
-static_assert(SPEAKER_SAMPLE_RATE == 24000, "采样率须与 welcome.wav 素材一致（24kHz，对齐小智）");
-
 
 // ===== SD 卡（SPI 模式，2026-10-28 从 dms-pager 移植）=====
 // 用户指定接线：模块 MISO→G13、SCK→G14、MOSI→G21、CS→G47
@@ -127,8 +108,6 @@ static_assert(SPEAKER_SAMPLE_RATE == 24000, "采样率须与 welcome.wav 素材�
 #define SD_PIN_SCK           GPIO_NUM_14
 #define SD_PIN_MOSI          GPIO_NUM_21
 #define SD_PIN_CS            GPIO_NUM_47
-#define SD_MOUNT_POINT       "/sdcard"
-#define SD_FREQ_KHZ          20000
 
 #define SD_PINS_OK(p) \
     ((p) != PRINTER_TX_PIN && (p) != PRINTER_RX_PIN && (p) != PRINTER_FLOW_PIN && \
@@ -144,5 +123,19 @@ static_assert(SD_PIN_MISO != SD_PIN_SCK && SD_PIN_MISO != SD_PIN_MOSI &&
               SD_PIN_MISO != SD_PIN_CS && SD_PIN_SCK != SD_PIN_MOSI &&
               SD_PIN_SCK != SD_PIN_CS && SD_PIN_MOSI != SD_PIN_CS,
               "SD 四个脚不能互相同脚");
+
+// ---- 运行期打印机引脚护栏（pswap/pscan 可改并持久化；不许碰系统脚与其它外设）----
+#define BOARD_PRINTER_PIN_OK(p)                                          \
+    ((p) != GPIO_NUM_19 && (p) != GPIO_NUM_20 && (p) != GPIO_NUM_43 && \
+     (p) != GPIO_NUM_44 && (p) != DMX512_TX_PIN && (p) != DMX512_RX_PIN && \
+     (p) != DMX512_DE_PIN && (p) != BUTTON_MODULE_GPIO && (p) != RESET_BUTTON_GPIO && \
+     (p) != IR_RECEIVER_GPIO && (p) != SPEAKER_I2S_BCLK_PIN && \
+     (p) != SPEAKER_I2S_LRCK_PIN && (p) != SPEAKER_I2S_DOUT_PIN && \
+     (p) != SD_PIN_MISO && (p) != SD_PIN_SCK && (p) != SD_PIN_MOSI && (p) != SD_PIN_CS)
+// pscan 候选：本板安全空闲脚（原 console_cmd.cc 写死的表已过时 —— 含被 SD 占用的 13/14/21/47 与恢复键 G5）
+constexpr int kBoardScanCandidates[] = {1, 2, 6, 9, 10, 11, 12, 39, 40, 41, 42, 48};
+
+// 与板型无关的外设参数 + 打印机引脚解析器（必须在引脚宏与 BOARD_PRINTER_PIN_OK 定义之后）
+#include "boards/common/board_common.h"
 
 #endif  // _ESP32S3_LUCKY_CONFIG_H_

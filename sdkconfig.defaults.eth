@@ -1,0 +1,7 @@
+# S3-ETH 板型变体的 sdkconfig 默认值（scripts/build s3-eth 用；生成独立的 sdkconfig.eth）
+# 叠加在 sdkconfig.defaults 之上：Flash/PSRAM/分区/WiFi 等全部沿用，只切换板型。
+CONFIG_BOARD_TYPE_ETH=y
+
+# esp_eth：启用 SPI 以太网公共层（W5500 驱动来自组件管理器 espressif/w5500，依赖它）
+CONFIG_ETH_ENABLED=y
+CONFIG_ETH_USE_SPI_ETHERNET=y

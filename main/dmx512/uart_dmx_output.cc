@@ -1,6 +1,6 @@
 #include "dmx512/uart_dmx_output.h"
 
-#include "boards/esp32s3_lucky/config.h"
+#include "boards/board_config.h"
 
 #include "esp_log.h"
 

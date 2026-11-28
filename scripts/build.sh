@@ -1,6 +1,7 @@
 #!/bin/bash
 # lucky-page 构建脚本（仅 ESP32-S3；基线：page-player/scripts/build.sh 裁剪）
 # 自带 IDF 环境导出，无需 activate 脚本。
+# Windows 用 scripts\build（= build.cmd → build.ps1），动作/参数与本脚本对齐。
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -17,11 +18,13 @@ export PATH="$IDF_TOOLS_PATH/cmake/4.0.3/CMake.app/Contents/bin:$IDF_TOOLS_PATH/
 
 TARGET="esp32s3"
 ACTION="build"
+VARIANT=""
 PORT=""
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case $1 in
+        s3-eth) VARIANT="eth"; shift ;;   # Waveshare ESP32-S3-ETH（W5500）：独立 sdkconfig.eth / 构建目录
         s3|esp32s3) shift ;;
         build) shift ;;
         flash) ACTION="build flash"; shift ;;
@@ -38,7 +41,16 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-BUILD_DIR="${PROJECT_DIR}/build-esp32s3"
+SUFFIX=""
+SDKCONFIG_ARG=()
+if [[ -n "${VARIANT}" ]]; then
+    SUFFIX="-${VARIANT}"
+    # 变体用自己的 sdkconfig 文件（首次由 defaults + defaults.<变体> 生成），与默认板型互不影响。
+    # ⚠ IDF 6.1 只认 CMake 变量 SDKCONFIG（-DSDKCONFIG=），不读同名环境变量 —— 必须每次 idf.py 都带上
+    export SDKCONFIG_DEFAULTS="${PROJECT_DIR}/sdkconfig.defaults;${PROJECT_DIR}/sdkconfig.defaults.${VARIANT}"
+    SDKCONFIG_ARG=(-DSDKCONFIG="${PROJECT_DIR}/sdkconfig.${VARIANT}")
+fi
+BUILD_DIR="${PROJECT_DIR}/build-esp32s3${SUFFIX}"
 OUTPUT_DIR="${PROJECT_DIR}/output"
 
 if [[ "$ACTION" == "fullclean" ]]; then
@@ -50,21 +62,21 @@ fi
 cd "$PROJECT_DIR"
 
 if [[ "$ACTION" == "monitor" ]]; then
-    idf.py -B "${BUILD_DIR}" $PORT monitor "${EXTRA_ARGS[@]}"
+    idf.py -B "${BUILD_DIR}" "${SDKCONFIG_ARG[@]}" $PORT monitor "${EXTRA_ARGS[@]}"
 elif [[ "$ACTION" == "merge-bin" ]]; then
     VERSION=$(grep -m1 'project(lucky-page VERSION' CMakeLists.txt | sed 's/.*VERSION \([0-9.]*\)).*/\1/')
     TIMESTAMP=$(date +%Y%m%d%H%M%S)
     mkdir -p "${OUTPUT_DIR}"
-    OUTPUT="${EXTRA_ARGS[0]:-lucky-page-esp32s3-${VERSION}-${TIMESTAMP}.bin}"
-    idf.py -B "${BUILD_DIR}" merge-bin --output "${OUTPUT_DIR}/${OUTPUT}"
+    OUTPUT="${EXTRA_ARGS[0]:-lucky-page-esp32s3${SUFFIX}-${VERSION}-${TIMESTAMP}.bin}"
+    idf.py -B "${BUILD_DIR}" "${SDKCONFIG_ARG[@]}" merge-bin --output "${OUTPUT_DIR}/${OUTPUT}"
     echo "固件已合并: ${OUTPUT_DIR}/${OUTPUT}"
 else
     if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
         echo "首次构建 ${BUILD_DIR}/（可能需要联网拉取组件元数据）..."
-        IDF_COMPONENT_CHECK_NEWER_VERSIONS=0 idf.py -B "${BUILD_DIR}" set-target "${TARGET}"
-        IDF_COMPONENT_CHECK_NEWER_VERSIONS=0 idf.py -B "${BUILD_DIR}" $ACTION $PORT "${EXTRA_ARGS[@]}"
+        IDF_COMPONENT_CHECK_NEWER_VERSIONS=0 idf.py -B "${BUILD_DIR}" "${SDKCONFIG_ARG[@]}" set-target "${TARGET}"
+        IDF_COMPONENT_CHECK_NEWER_VERSIONS=0 idf.py -B "${BUILD_DIR}" "${SDKCONFIG_ARG[@]}" $ACTION $PORT "${EXTRA_ARGS[@]}"
     else
         echo "增量构建: ${BUILD_DIR}/"
-        IDF_COMPONENT_CHECK_NEWER_VERSIONS=0 idf.py -B "${BUILD_DIR}" $ACTION $PORT "${EXTRA_ARGS[@]}"
+        IDF_COMPONENT_CHECK_NEWER_VERSIONS=0 idf.py -B "${BUILD_DIR}" "${SDKCONFIG_ARG[@]}" $ACTION $PORT "${EXTRA_ARGS[@]}"
     fi
 fi

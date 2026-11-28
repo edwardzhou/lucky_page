@@ -4,6 +4,9 @@ output/
 logs/*.log
 sdkconfig
 sdkconfig.old
+sdkconfig.eth
+sdkconfig.eth.old
+build-esp32s3-eth/
 managed_components/
 main/version_gen.h
 .DS_Store

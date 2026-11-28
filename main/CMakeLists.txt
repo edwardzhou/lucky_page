@@ -10,10 +10,14 @@ file(GLOB WEB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/web/*.cc")
 file(GLOB SPEAKER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/speaker/*.cc")
 # SD 卡服务（SPI，2026-10-28 移植自 dms-pager）
 file(GLOB STORAGE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/storage/*.cc")
+# 以太网服务（S3-ETH 板型 W5500 实现 / 其它板型为桩；2026-11-28 移植自 esp32-dmx-relay）
+file(GLOB NETWORK_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/network/*.cc")
 
 set(BOARD_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/button.cc"
 )
+
+# 板型由 Kconfig BOARD_TYPE 选择（sdkconfig / sdkconfig.eth），引脚在 boards/<板>/config.h
 
 idf_component_register(
     SRCS
@@ -35,6 +39,7 @@ idf_component_register(
         ${WEB_SOURCES}
         ${SPEAKER_SOURCES}
         ${STORAGE_SOURCES}
+        ${NETWORK_SOURCES}
         ${BOARD_SOURCES}
     # 点阵字库嵌入固件（图形模式用；放固件里而不是 SPIFFS，
     # 因为烧固件/OTA 会重写 SPIFFS 资源分区，用户素材会丢 —— 见评审 G3）
@@ -62,6 +67,9 @@ idf_component_register(
         esp_driver_spi
         fatfs
         sdmmc
+        # 以太网（S3-ETH 板型 W5500；W5500 驱动本身来自组件管理器 espressif/w5500，见 idf_component.yml）
+        # esp_eth 始终声明：组件依赖在 Kconfig 展开前解析，条件 REQUIRES 不可靠；WiFi 板型不引用其符号
+        esp_eth
         dw_printer
         button
         esp_wifi

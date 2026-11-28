@@ -24,6 +24,7 @@
 #include "printer/printer_uart.h"
 #include "lottery/time_source.h"
 #include "wifi/wifi_config.h"
+#include "network/ethernet.h"
 #include "wifi/wifi_manager.h"
 #include "speaker/speaker_service.h"
 #include "printer/receipt_defaults.h"
@@ -163,18 +164,19 @@ static void CmdPpins() {
                lv[2] ? "H" : "L", verdict);
     }
     auto& s = Settings::GetInstance();
-    printer_uart_set_pins(s.printer_tx_pin(), s.printer_rx_pin());
+    const PrinterPins resolved = ResolvePrinterPins(s.printer_tx_pin(), s.printer_rx_pin(), s.printer_flow_pin());
+    printer_uart_set_pins(resolved.tx, resolved.rx);
     printf("说明: 打印机 TX 脚应见「外部驱动=高」(UART 空闲高)。\n");
 }
 
-// pscan —— 扫描全部安全空闲脚，找出打印机实际接在哪
+// pscan —— 扫描本板安全空闲脚（kBoardScanCandidates），找出打印机实际接在哪
+// ⚠ 候选表必须按板型给：S3-ETH 上 G9~G14 是 W5500，gpio_reset_pin 会把网口复位
 static void CmdPscan() {
-    static const int kCands[] = {1, 2, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 21, 38, 39, 40, 41, 42, 47, 48};
-    const int n = sizeof(kCands) / sizeof(kCands[0]);
-    printf("扫描空闲脚（找外部驱动；在用: DMX=4/17/18 按钮=8 控制台=43/44 USB=19/20）:\n");
+    const int n = sizeof(kBoardScanCandidates) / sizeof(kBoardScanCandidates[0]);
+    printf("扫描空闲脚（找外部驱动；候选表按板型）：\n");
     int found = 0;
     for (int i = 0; i < n; ++i) {
-        const int pin = kCands[i];
+        const int pin = kBoardScanCandidates[i];
         int lv[3];
         const gpio_pull_mode_t modes[3] = {GPIO_FLOATING, GPIO_PULLUP_ONLY, GPIO_PULLDOWN_ONLY};
         for (int m = 0; m < 3; ++m) {
@@ -200,7 +202,8 @@ static void CmdPscan() {
         printf("  共 %d 个脚有外部驱动。打印机 TX 应为「外部驱动=高」\n", found);
     }
     auto& s = Settings::GetInstance();
-    printer_uart_set_pins(s.printer_tx_pin(), s.printer_rx_pin());
+    const PrinterPins resolved = ResolvePrinterPins(s.printer_tx_pin(), s.printer_rx_pin(), s.printer_flow_pin());
+    printer_uart_set_pins(resolved.tx, resolved.rx);
 }
 
 static void CmdPdump() {
@@ -262,27 +265,34 @@ static void CmdPflow(const char* arg) {
         return;
     }
     auto& s = Settings::GetInstance();
-    esp_err_t err = printer_uart_set_flow(s.printer_flow_pin(), (printer_flow_t)mode);
+    const PrinterPins pins = ResolvePrinterPins(s.printer_tx_pin(), s.printer_rx_pin(), s.printer_flow_pin());
+    esp_err_t err = printer_uart_set_flow(pins.flow, (printer_flow_t)mode);
     if (err == ESP_OK) {
         s.set_printer_flow_mode(mode);
         s.SaveSync();
-        printf("流控已设为 %s（脚 G%d）并持久化\n", FlowName(mode), s.printer_flow_pin());
+        printf("流控已设为 %s（脚 G%d）并持久化\n", FlowName(mode), pins.flow);
     } else {
         printf("设置失败: %s\n", esp_err_to_name(err));
     }
 }
 
-// pswap —— 交换 TX/RX（接线接反的最快补救，持久化）
+// pswap —— 交换 TX/RX（接线接反的最快补救，持久化）。
+// 新引脚必须过本板护栏（BOARD_PRINTER_PIN_OK），否则拒绝且不落库
 static void CmdPswap() {
     auto& s = Settings::GetInstance();
-    int tx = s.printer_tx_pin();
-    int rx = s.printer_rx_pin();
-    esp_err_t err = printer_uart_set_pins(rx, tx);
+    const PrinterPins cur = ResolvePrinterPins(s.printer_tx_pin(), s.printer_rx_pin(), s.printer_flow_pin());
+    const int tx = cur.rx;
+    const int rx = cur.tx;
+    if (!BOARD_PRINTER_PIN_OK(tx) || !BOARD_PRINTER_PIN_OK(rx)) {
+        printf("拒绝：交换后 TX=G%d RX=G%d 在本板不可用（板载资源占用），未改动\n", tx, rx);
+        return;
+    }
+    esp_err_t err = printer_uart_set_pins(tx, rx);
     if (err == ESP_OK) {
-        s.set_printer_tx_pin(rx);
-        s.set_printer_rx_pin(tx);
+        s.set_printer_tx_pin(tx);
+        s.set_printer_rx_pin(rx);
         s.SaveSync();
-        printf("TX/RX 已交换: TX=G%d RX=G%d（已持久化）\n", rx, tx);
+        printf("TX/RX 已交换: TX=G%d RX=G%d（已持久化）\n", tx, rx);
     } else {
         printf("交换失败: %s\n", esp_err_to_name(err));
     }
@@ -348,12 +358,19 @@ static void CmdWifi(const char* arg) {
             printf("用法: wifi set <ssid> [password]\n");
             return;
         }
+        // 连上才保存（与网页同一条路径）：密码错不会落盘，用 wifi 查看失败分类
         std::string err;
-        if (wifi_manager::ApplySta(ssid, n >= 2 ? pass : "", &err)) {
-            printf("已保存并连接: %s（用 wifi 查看结果）\n", ssid);
+        if (wifi_manager::ConnectTo(ssid, n >= 2 ? pass : "", &err)) {
+            printf("已发起连接: %s（拿到 IP 才保存；用 wifi 查看结果，wifi cancel 取消）\n", ssid);
         } else {
             printf("失败: %s\n", err.c_str());
         }
+        return;
+    }
+    // wifi cancel —— 取消进行中的连接 / 清除上次失败结果
+    if (strncmp(arg, "cancel", 6) == 0) {
+        wifi_manager::CancelConnect();
+        printf("已取消连接（有已保存网络则后台自动连回，凭据未保存）\n");
         return;
     }
     if (strncmp(arg, "off", 3) == 0) {
@@ -481,11 +498,74 @@ static void CmdWifi(const char* arg) {
         printf(" %s%s", saved[i].ssid.c_str(), saved[i].password.empty() ? "(开放)" : "");
     }
     printf("%s  后台自动重连\n", saved.empty() ? "（无 → 仅热点模式）" : "");
+    // 以太网（S3-ETH 板型）：没有的板不显示，避免让人以为丢了功能
+    if (ethernet::Supported()) {
+        const auto eth = ethernet::Status();
+        printf("  以太网: %s 模式=%s IP=%s/%s gw=%s（eth 查看详情 / eth dhcp / eth ip <ip> <mask> <gw>）\n",
+               eth.link_up ? "链路已连接" : "链路断开", eth.use_dhcp ? "DHCP" : "静态",
+               eth.ip.empty() ? "-" : eth.ip.c_str(), eth.netmask.empty() ? "-" : eth.netmask.c_str(),
+               eth.gw.empty() ? "-" : eth.gw.c_str());
+    }
+    // 用户发起的连接：进行中 / 上次失败的分类与原因码（密码错 → auth，排查建议见网页）
+    if (s.connect_pending) {
+        printf("  用户连接: 进行中 → 「%s」（wifi cancel 取消）\n", s.connect_target);
+    } else if (s.connect_error != 0) {
+        printf("  用户连接: 上次连接「%s」失败 → %s (reason=%d)；凭据未保存\n", s.connect_target,
+               WifiConnectErrorName((WifiConnectError)s.connect_error), (int)s.connect_error_reason);
+    }
     printf("  用法: wifi scan | wifi set <ssid> <pass> | wifi off\n");
-    printf("        wifi disc（断开留凭据）| wifi on（重连）| wifi ascan（异步扫描）\n");
+    printf("        wifi disc（断开留凭据）| wifi on（重连）| wifi cancel（取消连接）| wifi ascan（异步扫描）\n");
     printf("        wifi ap <名> | wifi appass <密码> | wifi resetnet（= 长按恢复按钮）\n");
     printf("        wifi ip <ip> <mask> <gw> | wifi dhcp     rstbtn | rstmon [秒]（引脚监视）\n");
     printf("        btbtn（抽奖按钮自检：触发电平/去抖/限流/当前电平/统计）\n");
+}
+
+// eth [dhcp | ip <ip> <mask> <gw>] —— 以太网状态与配置（S3-ETH 板型；配错静态 IP 时靠 WiFi 热点救援）
+static void CmdEth(const char* arg) {
+    if (!ethernet::Supported()) {
+        printf("本板没有以太网（仅 Waveshare ESP32-S3-ETH 板型有板载 W5500）\n");
+        return;
+    }
+    if (strncmp(arg, "dhcp", 4) == 0) {
+        std::string err;
+        printf(ethernet::UseDhcp(&err) ? "以太网已切回 DHCP\n" : "失败: %s\n", err.c_str());
+        return;
+    }
+    if (strncmp(arg, "ip ", 3) == 0) {
+        char ip[20] = "", mask[20] = "", gw[20] = "";
+        int n = sscanf(arg + 3, "%19s %19s %19s", ip, mask, gw);
+        if (n < 1) {
+            printf("用法: eth ip <ip> [mask] [gw]（掩码默认 255.255.255.0，网关默认自动算）\n");
+            return;
+        }
+        std::string err;
+        const bool applied = ethernet::SetStaticIp(ip, n >= 2 ? mask : "", n >= 3 ? gw : "", &err);
+        if (applied) {
+            printf("已设静态 IP %s（%s）\n", ip, ethernet::LinkUp() ? "链路已连接，立即生效" : "链路未起，插网线后生效");
+        } else if (err.empty()) {
+            printf("已保存静态 IP %s，但未能立即应用（重启后生效；或用 eth dhcp 回退）\n", ip);
+        } else {
+            printf("失败: %s（未保存）\n", err.c_str());
+        }
+        return;
+    }
+    const auto st = ethernet::Status();
+    printf("以太网: %s %s 模式=%s\n", st.enabled ? "W5500" : "无", st.link_up ? "链路已连接" : "链路断开",
+           st.use_dhcp ? "DHCP" : "静态");
+    printf("  当前 IP=%s 掩码=%s 网关=%s\n", st.ip.empty() ? "-" : st.ip.c_str(),
+           st.netmask.empty() ? "-" : st.netmask.c_str(), st.gw.empty() ? "-" : st.gw.c_str());
+    printf("  持久化: 静态 %s / %s gw %s\n", st.static_ip.empty() ? "-" : st.static_ip.c_str(),
+           st.static_mask.c_str(), st.static_gw.empty() ? "(自动)" : st.static_gw.c_str());
+    printf("  用法: eth dhcp | eth ip <ip> [mask] [gw]    配错静态 IP 可连 WiFi 热点 192.168.4.1 改回\n");
+}
+
+// ethdbg —— 读 W5500 寄存器原始值（链路一直断时用它区分"PHY 无链路"与"驱动没起来"）
+static void CmdEthDbg() {
+    printf("W5500: %s\n", ethernet::DebugInfo().c_str());
+    // SPI 各脚的 IO 配置（方向/上拉/矩阵信号），打印到控制台
+    printf("--- W5500 相关 GPIO 配置（G9~G14）---\n");
+    gpio_dump_io_configuration(stdout, (1ULL << 9) | (1ULL << 10) | (1ULL << 11) | (1ULL << 12) |
+                                            (1ULL << 13) | (1ULL << 14));
 }
 
 // rstmon [秒] —— 监视恢复按钮引脚电平变化（排查"没人按却被触发"）
@@ -755,6 +835,8 @@ static void ProcessLine(char* line) {
         } else if (strncmp(line, "pdemo ", 6) == 0) CmdPdemo(line + 6);
         else if (strncmp(line, "ptime ", 6) == 0) CmdPtime(line + 6);
         else if (strncmp(line, "wifi", 4) == 0) CmdWifi(line[4] ? line + 5 : "");
+        else if (strncmp(line, "ethdbg", 6) == 0) CmdEthDbg();
+        else if (strncmp(line, "eth", 3) == 0) CmdEth(line[3] ? line + 4 : "");
         else if (strncmp(line, "rstbtn", 6) == 0) CmdRstBtn();
         else if (strncmp(line, "btbtn", 5) == 0) CmdBtBtn();
         else if (strncmp(line, "rstmon", 6) == 0) CmdRstMon(line[6] ? line + 7 : "");
@@ -834,6 +916,9 @@ extern "C" void console_cmd_start() {
     uart_vfs_dev_port_set_rx_line_endings(0, ESP_LINE_ENDINGS_CR);
     uart_vfs_dev_port_set_tx_line_endings(0, ESP_LINE_ENDINGS_CRLF);
 #endif
-    xTaskCreate(ConsoleTask, "console", 4096, nullptr, 3, nullptr);
+    // 控制台任务栈 4096 → 8192：wifi resetnet 整条链（Settings 落盘 + 改热点名/密码 + DHCP +
+    // 以太网 ApplyIpSettings 的字符串解析 + 日志 vprintf）都在本任务里跑，4K 时在 S3-ETH 真机上
+    // 栈溢出重启（2026-11-28 回归抓到）。控制台是救援通道，宁可多给栈。
+    xTaskCreate(ConsoleTask, "console", 8192, nullptr, 3, nullptr);
     ESP_LOGI(TAG, "串口命令就绪：draw/ptest/pstatus/pprobe/ppins/pscan/pdump/preceipt/ptmpl/prizes/gbtest");
 }

@@ -124,7 +124,7 @@ TTL 热敏打印机出票；Web 页面配置奖池/小票版式/Logo/标定/WiFi
 | 接口 | `PUT /api/wifi/ap`（改热点名 **和/或** 热点密码 `ap_pass`，空串=复原默认）· `PUT /api/wifi/ip`（`{dhcp:true}` 或 `{ip,netmask,gateway}`）· `POST /api/wifi/disconnect`（断开**保留凭据**）· `POST /api/wifi/reconnect`（用已保存凭据重连）· `POST /api/wifi/scan`（**启动异步扫描**）· `GET /api/wifi/scan`（轮询 `{running}` / `{done,aps[]}`） |
 | 持久化 | `ap_ssid`（空=默认 `lucky-page-XXXX`）· `ip_mode`（0=DHCP/1=静态）· `st_ip`/`st_mask`/`st_gw` |
 | 安全校验 | 掩码必须**连续 1**、网关必须与 IP **同网段**、网关≠本机 IP；热点名 1..31 字节且无控制字符/首尾空格（都是"配错就失联"的现场事故点）|
-| **断开要真的断** | `s_user_disconnected` 置位后退避任务**不再自动重连**，直到 `ApplySta`/`ReconnectSta` 或重启（否则 1 秒后就连回来，功能是假的）|
+| **断开要真的断** | `s_user_disconnected` 置位后退避任务**不再自动重连**，直到 `ConnectTo`/`ReconnectSta` 或重启（否则 1 秒后就连回来，功能是假的）|
 | **扫描白名单不放松** | 异步扫描沿用 `WifiStaCanScan`：已连接时仍拒绝（会打断连接），提示语不变 |
 | **密码不回显 → 必须有 reconnect 接口** | 前端拿不到已保存密码，若无 `POST /api/wifi/reconnect`，"断开"在界面上就是**单向门**（只能靠串口救）|
 | **`esp_netif_ip_info_t` 是 lwIP 内部序** | 必须 `IP4_ADDR(&info.ip, o1,o2,o3,o4)`；直接赋 `ParseIpv4` 的"大端数值"会**字节反序**（真机事故：设完显示 252.0.168.192，若非热点兜底即失联）|
@@ -143,8 +143,34 @@ TTL 热敏打印机出票；Web 页面配置奖池/小票版式/Logo/标定/WiFi
 | 页面内容 | 2026-10-26 起新增第 7 页 `pages.html`：每页文字 + 图片（从素材库选）；模板块 `page_text`/`page_image`；图片仅 canvas 生效；接口 `/api/assets`、`/api/pages/content` |
 | 音效 | 第 8 页 `sound.html`：欢迎/中奖/落空可上传自定义（浏览器转 24k mono WAV，≤4s），存 media 分区尾部 3×192KiB；接口 `/api/sounds`；未上传回落默认 |
 | SD 卡 | 第 9 页 `sdcard.html`：文件管理（列表/上传/下载/删除/重命名/新建目录/挂载卸载）；**有卡时素材优先存 SD**（`/sdcard/lucky/{assets,sounds}`），无卡回落 flash 槽；接口 `/api/sdcard/*`；FATFS **CP936** + `storage/sd_name_codec` 做 UTF-8↔GBK；`HTTPD_MAX_URI_LEN=1024`（长中文路径） |
+| **配网能力**（移植自 esp32-dmx-relay，2026-11-28）| ① **连上才保存**：`PUT /api/wifi` → `wifi_manager::ConnectTo`，拿到 IP 才落盘（GOT_IP 事件经 `Application::Schedule` 投主线程写 Settings，Settings 归主线程所有）；**错密码不会保存、不会重启后反复试**；`ApplySta` 已删除。② **失败分类**：纯函数 `wifi/wifi_connect_error.{h,cc}`（`auth` {2,14,15,23,202,204} / `not_found` 201 / `dhcp` 已关联 20s 无 IP / `timeout` / `other`），`GET /api/wifi` 回 `connect_pending/connect_target/connect_error/connect_error_reason`（**用户发起那次的冻结结果**，后台重连不覆盖）+ `last_error/last_error_reason`（后台）；认证失败立即判负、其它最多 3 次。③ **首次配网提示**：`needs_net_setup` = WiFi 已起 && 未保存 && 未连接；`net-setup-prompt.js` 在 8 个页面（除 wifi.html）**自动判定**（模块自己调 `maybePrompt`，页面不用管），会话一次（sessionStorage）/「不再提示」（localStorage）。④ `POST /api/wifi/cancel`（取消/清除失败）、`POST /api/wifi/promote`（纯重排，不要密码）；串口 `wifi cancel`。⑤ **已连接/连接在途时拒绝新连接**（同扫描白名单；提示先「断开」，凭据保留，新网络连不上后台自动连回）—— 不做源项目的"预扫描+回滚"，因为本项目禁止已连接时扫描 |
 | 宽度 | **6 页统一 `--w-page:760px`**；唯一例外是小票编辑页 `body.wide`（要与属性栏并排）。WiFi 页曾短暂用 480px 窄列（artnet 观感），用户要求"与其他页一致"后已取消 → **宽度例外必须显式枚举进断言**（`mobile_layout_check.py` 的 `WANT` 表 + `web_smoke.py` 真机复核），不能悄悄放宽 |
 | 风险操作验证纪律 | "真的断开一次""真的设静态 IP"这类会改变可达性的验证**走串口**，HTTP 只测校验负例与可逆项（改热点名只影响 AP 接口，安全）|
+
+### 1.8 S3-ETH 板型（Waveshare ESP32-S3-ETH，板载 W5500；2026-11-28 移植自 esp32-dmx-relay）
+
+| 项 | 值 |
+|---|---|
+| 选板 | Kconfig「lucky-page → 开发板型号」`BOARD_TYPE_LUCKY`（默认）/ `BOARD_TYPE_ETH`；`boards/board_config.h` 按它选 `boards/<板>/config.h`，**驱动层只 include `board_config.h`**；与板型无关的参数（去抖/波特率/采样率…）在 `boards/common/board_common.h` |
+| 构建 | `scripts\build s3-eth build` / `bash scripts/build.sh s3-eth …` → **独立 `sdkconfig.eth`**（由 `sdkconfig.defaults` + `sdkconfig.defaults.eth` 生成）+ `build-esp32s3-eth/`；两个板型产物并存，切板不用 fullclean |
+| 接线（用户选定，`boards/esp32s3_eth/config.h`）| DMX TX G17 / RX G18 / DE G16；打印机 TX G1 / RX G2 / CTS G38；抽奖按钮 G39；恢复按钮 G40；喇叭 BCLK G41 / LRCK G42 / DOUT G47；红外（未用）G15；**SD = 板载 TF 座** CS G4 / MISO G5 / MOSI G6 / SCK G7（**SPI3**） |
+| 板载固定 | W5500：SPI2，MOSI G11 / MISO G12 / SCLK G13 / CS G14 / RST G9 / INT G10，20 MHz |
+| **排针只有 13 个可用 GPIO** | G1、G2、G15~G18、G38~G42、G47、G48。占死：G0/3/45/46 strapping、G4~7 TF 座、**G8 摄像头电源门控（不在排针上，不能当按钮）**、G9~14 W5500、G19/20 USB、G21 WS2812、G26~37 Octal PSRAM、G43/44 UART0 —— `config.h` 的 static_assert 拒绝任何功能脚落在上面 |
+| **TF 与 W5500 不能共用 SPI 主机** | 两者引脚不同（4~7 vs 9~14），SD 必须 SPI3、W5500 SPI2；`static_assert(ETH_SPI_HOST != SD_SPI_HOST)` |
+| 网络行为 | 上电 WiFi APSTA 照旧 + 以太网；以太网拿到 IP → **默认路由**（HTTP/SNTP 走有线）；拔网线 → 回退 WiFi STA（已连接）或 AP；STA 拿到 IP 时仅在以太网不是主接口才接管。**回退时不要重复 set AP 为默认**（会把 AP 标成"手动默认"，阻断 STA 自动接管 —— 源项目真机踩过） |
+| IP 配置 | Settings `eth_dhcp`(1) / `eth_ip` / `eth_mask`(255.255.255.0) / `eth_gw`(空=自动算 `(ip&mask)\|1`)；静态 IP 走本项目严格校验（掩码连续、网关同网段）；**恢复按钮/`wifi resetnet` 一并回 DHCP** |
+| 接口 | `GET /api/eth`（`enabled/link_up/use_dhcp/ip/netmask/gw/static_*`，无以太网的板 `enabled:false`）、`POST /api/eth`（`{use_dhcp:true}` 或 `{use_dhcp:false,static_ip,static_netmask?,static_gw?}`；非法 → 400 不落库；真切静态 IP 可能掐断当前连接，属正常）。路由 58→60（+2 静态 = 62 ≤ 64） |
+| 页面 | 网络页「以太网（有线）」卡：`enabled:false` 整卡隐藏（WiFi 板/演示模式看不到）；状态行 + 内联 DHCP/静态编辑，样式复用 STA IP 卡 |
+| 配网提示 | **有线已拿到 IP → 不弹**"未配置 WiFi"（与源项目不同：抽奖机走有线即可用；`NeedsNetSetup(…, eth_up)`） |
+| 串口 | `eth`（状态）/ `eth dhcp` / `eth ip <ip> [mask] [gw]`；`wifi` 状态末尾有以太网摘要；**`ethdbg`** 读 W5500 寄存器原始值 + G9~G14 的 GPIO 配置（链路一直断时先看它） |
+| **打印机引脚来自 NVS，必须过板级护栏** | `pswap` 可改打印机 TX/RX 并持久化，所以 `application.cc` 取的是 `Settings::printer_tx_pin()` 而不是板级宏 —— 真机踩到：S3-ETH 板沿用了 NVS 里的 9/10/11（= **W5500 的 RST/INT/MOSI**），UART2 直接驱动网口的脚。现在每块板 `config.h` 定义 `BOARD_PRINTER_PIN_OK(p)`，`ResolvePrinterPins()`（`boards/common/board_common.h`）把不在本板允许范围的 NVS 值回落到板级默认并打 W 日志；`pswap` 拒绝非法脚；`pscan` 候选表 `kBoardScanCandidates[]` 按板型给（在 S3-ETH 上对 G9~G14 做 `gpio_reset_pin` 会复位 W5500） |
+| **W5500 驱动（espressif/w5500 2.0.1）的三个事实** | ① `w5500_verify_id` 只定义、**从未被调用**：`esp_eth_mac_new_w5500` 成功 ≠ 芯片在应答，要自己读 VERSIONR（期望 0x04）；② 寄存器全地址 = `offset<<16 \| bsb<<3`（`W5500_ADDR_OFFSET=16`，**不是 `<<8`**，按 `<<8` 拼会读到全 0 并误判为芯片不应答 —— 本机踩到）；③ **INT 与轮询互斥**：`int_gpio_num>=0` 与 `poll_period_ms>0` 同时给会让 `esp_eth_mac_new_w5500` 返回 NULL |
+| 本机真机结论（2026-11-28）| VERSIONR=0x04、PHYCFGR=0xF8（RST 正常、自协商）但 **LNK=0**：芯片与 SPI 都好，**PHY 报告无链路伙伴** → 属物理层（网线/交换机端口/RJ45 灯），不是固件问题； wired 不通时设备仍可靠 WiFi AP/STA 访问 |
+| 控制台任务栈 | **8192**（原 4096）。`wifi resetnet` 整条链（Settings 落盘 + 改热点名/密码 + DHCP + 以太网 ApplyIpSettings + 日志 vprintf）都在控制台任务里跑，4K 时栈溢出重启（真机回归抓到） |
+| ⚠ 变体 sdkconfig 的坑 | IDF 6.1 只认 **CMake 变量** `SDKCONFIG`（`idf.py -DSDKCONFIG=…`），**不读同名环境变量**（`SDKCONFIG_DEFAULTS` 环境变量则读）。只导出环境变量的后果：变体构建把默认板型的 `sdkconfig` 改写成 `BOARD_TYPE_ETH`（本机真踩到，靠 `set-target` 留下的 `sdkconfig.old` 还原）。两个构建脚本都已改成每次 `idf.py` 带 `-DSDKCONFIG=` |
+| 未真机验证 | 本机无设备：烧录、链路 up/down 切换、板载 TF、各外设新引脚都要按评审 44 的清单跑一遍 |
+
+> 2026-11-28 已做 S3-ETH 真机回归（评审 44）：烧录/AP/STA/HTTP 109/冒烟 48/片上单测 345 全过；**有线链路 LNK=0 待用户查网线**；板载 TF 座未插卡（挂载 3 次超时后降级，属正常）。
 
 ---
 
@@ -155,8 +181,16 @@ main/
   application.{h,cc}        启动编排、主线程调度（Schedule）、PrintTemplateForTest
   console_cmd.cc            串口命令（真机排障主力）
   settings.{h,cc}           数据驱动字段表（新增字段：加成员 + 字段表加一行）
-  wifi/wifi_manager.{h,cc}  AP+STA 管理、退避重连、异步扫描、断开/重连、热点改名、静态 IP
-  wifi/wifi_config.{h,cc}   纯函数层（凭据/热点名/IPv4 与静态 IP 校验、状态白名单、退避、JSON）
+  boards/board_config.h     板型选择（Kconfig BOARD_TYPE → boards/<板>/config.h）；驱动层只 include 它
+  boards/common/board_common.h  与板型无关的外设参数（去抖/波特率/采样率…）+ 参数护栏
+  boards/esp32s3_lucky/config.h 默认板（N16R8）引脚 + 冲突 static_assert
+  boards/esp32s3_eth/config.h   Waveshare ESP32-S3-ETH 引脚（用户选定）+ 板载资源占位 static_assert
+  network/ethernet.{h,cc}   以太网服务：S3-ETH 板型 = W5500 驱动 + 默认路由策略；其它板型 = 桩
+  wifi/wifi_manager.{h,cc}  AP+STA 管理、退避重连、异步扫描、断开/重连、热点改名、静态 IP、
+                            ConnectTo（连上才保存）/ CancelConnect / PromoteSaved、DHCP 超时判定
+  wifi/wifi_config.{h,cc}   纯函数层（凭据/热点名/IPv4 与静态 IP 校验、状态白名单、退避、JSON、NeedsNetSetup、
+                            以太网默认网关 / 静态配置解析 Ipv4DefaultGateway / ResolveEthStaticConfig）
+  wifi/wifi_connect_error.{h,cc} 纯函数层：连接失败分类（IsWifiAuthFailure / ClassifyWifiDisconnect / 重试策略）
   printer/
     printer_uart.{h,cc}     UART 收发、纸尽探测、pdump 抓帧（**只保留最后 1024B**）
     printer_service.{h,cc}  打印任务（互斥+任务通知）、缺纸跳过、整帧日志
@@ -166,8 +200,8 @@ main/
     bmp_canvas.{h,cc}       位图画布（图形模式的"文字压图"能力，含点阵字库解析）
     logo_store.{h,cc}       素材独立分区读写（CRC 校验 + 从 SPIFFS 一次性迁移）
     printer_logo.cc         LGO1 校验、GS v 0 分块
-  web/web_server.{h,cc}     38 个接口（含标定 `/api/adjust` 与 WiFi 进阶 `/api/wifi/ap|ip|
-                            disconnect|reconnect|scan`）；
+  web/web_server.{h,cc}     58 个接口（含标定 `/api/adjust`、WiFi 进阶 `/api/wifi/ap|ip|
+                            disconnect|reconnect|scan`、配网 `/api/wifi/cancel|promote`）；
                             `MainSync` 单层类型擦除投递主线程；`kMaxUriHandlers` 有 static_assert 护栏
   storage/sd_card.{h,cc}    SD 卡服务（SPI：MISO=G13/SCK=G14/MOSI=G21/CS=G47；
                             延迟挂载/3 次重试/失败降级；IDF esp_vfs_fat + FATFS）
@@ -189,6 +223,8 @@ main/
                             ⚠ 被 mobile_layout_check 锁定的量纲：760px · 卡片 16/12 ·
                             按钮 8×16·14·8 · 输入 8×10·14·8 · h3 15px —— 改前先看断言
   assets/spiffs_contents/app.js   共享脚本（按 URL 自动高亮当前页菜单，避免各页手写漂移）
+  assets/spiffs_contents/net-setup-prompt.js  未配网提示（8 页引入，自动判定 needs_net_setup；node 单测）
+  assets/spiffs_contents/wifi-connect.js      连接状态/失败标题/建议文案（纯逻辑，node 单测；wifi.html 用）
   assets/font24.bin         点阵字库（EMBED 进固件，7542 字形/≈630KB）
 test_apps/                  单测宿主（独立分区表！见 §四-6）
 tools/gen_border.py         花纹边框素材生成
@@ -196,6 +232,12 @@ tools/gen_font.py           点阵字库生成（`--gb2312` 全覆盖）
 scripts/api_verify.py       HTTP 接口验收（可复跑）
 scripts/web_smoke.py        前端浏览器冒烟（playwright，含手机视口段）
 scripts/mobile_layout_check.py  手机布局离线校验（本地 mock，不需真机，出截图）
+scripts/build.ps1 + build.cmd   Windows 构建（语义对齐 build.sh；自导出 v6.1 环境并做版本闸门；build.cmd 绕过执行策略）
+                                    两端都支持 s3-eth 变体（-DSDKCONFIG=sdkconfig.eth，见 §1.8）
+sdkconfig.defaults          默认板型（lucky 板）的 sdkconfig 默认值
+sdkconfig.defaults.eth      S3-ETH 变体叠加项（BOARD_TYPE_ETH + esp_eth SPI）
+scripts/wifi_connect_test.mjs          wifi-connect.js 纯逻辑单测（node，不需设备/浏览器）
+scripts/net_setup_prompt_test.mjs      配网提示模块单测 + 9 页接线断言（node）
 ```
 
 ---
@@ -227,6 +269,9 @@ scripts/mobile_layout_check.py  手机布局离线校验（本地 mock，不需�
    漏一处 → **画布保存一次就丢字段**（曾丢 `bg` → 背景层退化成普通图 → 整票版式崩坏）。
 3. **"纯函数规则 + 单测通过" ≠ "规则生效"**：必须接进**调用点**并在集成路径验一次
    （曾写了 `WifiStaCanScan` 却没接到 `Scan()`，已连接时扫描把连接打断）。
+   2026-11-28 又一次：配网提示模块导出了 `maybePrompt()`、node 单测全绿，但**没有任何地方调用它**——
+   页面上永远不弹；是浏览器冒烟抓到的。→ 前端"通用模块"要么**自动执行**，要么接线断言必须查到
+   "有人调用"，只查 `<script src>` 存在不够。
 4. **排障工具的自身缺陷会伪装成产品缺陷**：
    `pdump` 只留尾部 1024B（帧头的大图看不到）、硬编码 1000ms 超时、测试没滚动导致"拖动失败"。
    → **归因前先做量纲估算**（例：15KB ÷ 11.5B/ms = 1.3s > 1.0s 超时），并换一个独立证据交叉验证。
@@ -349,6 +394,32 @@ scripts/mobile_layout_check.py  手机布局离线校验（本地 mock，不需�
     断言失败时先怀疑自己的期望，再怀疑实现。
     另注：本项目 `EXPECT_EQ(a,b)` 内部按 `(b,a)` 调 Unity，报错 "Expected X Was Y" 里的 X 是**实际值**。
 
+27. **多板型变体的 sdkconfig 路径：IDF 6.1 只认 CMake 变量 `-DSDKCONFIG=`，不读同名环境变量。**
+    真机踩坑（2026-11-28）：给 `s3-eth` 变体只 `export SDKCONFIG=sdkconfig.eth`，构建照样读写默认板型的
+    `sdkconfig`，把 `CONFIG_BOARD_TYPE_ETH=y` 写进了 lucky 板的配置（靠 `set-target` 留下的 `sdkconfig.old` 还原）。
+    `SDKCONFIG_DEFAULTS` 环境变量倒是读的。→ 变体构建每次 `idf.py` 都带 `-DSDKCONFIG=…`；
+    验证隔离要看**两个构建目录各自的 `config/sdkconfig.h`**，别只看根目录文件。
+28. **换板型先查排针与板载占用，再分配功能脚。** Waveshare S3-ETH 排针只有 13 个可用 GPIO，
+    G8 是摄像头电源门控（不在排针上、不能当按钮）、G4~7 是 TF 座、G9~14 是 W5500 —— lucky 板的
+    打印机 G9/10/11、按钮 G8、恢复键 G5 全部撞车。且板载 TF 与 W5500 引脚不同，**不能共用 SPI 主机**。
+    引脚事实以 Waveshare wiki / espboards.dev 引脚图为准；每块板的 `config.h` 用 static_assert 把
+    板载占用全部锁死（见 `boards/esp32s3_eth/config.h` 的 `S3ETH_RESERVED_PIN`）。
+29. **换固件不擦 NVS = 继承别人的配置。** NVS 命名空间 `settings` 与 esp32-dmx-relay 相同，S3-ETH 板上
+    烧 lucky 固件后直接继承了 dmx-relay 留下的 `eth_*` 静态 IP（192.168.0.214，旧网段）与打印机引脚。
+    把一块板改作他用先 `esptool erase-region 0x9000 0x4000`（NVS 分区，`partitions/16m.csv`）；
+    运行期所有"从 NVS 取引脚/IP"的地方都要过校验（见 §1.8 打印机引脚护栏）。
+30. **`api_verify.py` 的 ⑤c（改热点名/密码）会切断热点连接**：本机若正通过**设备热点**访问设备，改热点名
+    瞬间连接被重置（WinError 10054），后面全部超时 —— 假失败。该段必须走 **STA**；而大页面
+    （receipt/wifi 等几十 KB）在弱 WiFi（RSSI ≈ -82）下会超时，应走**热点**。两条链路各跑一遍、按段取并集。
+    `web_smoke.py` 曾把"新设备没传 Logo → /api/logo 404"记成 API 错误与 JS 异常（已改为按 URL 精确判定）。
+31. **USB-Serial-JTAG 开机日志会丢行**：开机瞬间刷出的若干行（包括 `[7/7] 启动完成`、Eth 的日志）
+    可能整段丢失，**"没看到某行日志"不等于"卡住"**（本机据此误判过一次 `ethernet::Start()` 死锁）。
+    判断设备状态要用串口命令问设备（`wifi`/`eth`/`ethdbg`），不要靠日志行的有无。
+32. **控制台任务里的"长链路命令"要算栈**：`wifi resetnet` 一条命令串起 Settings 落盘、改热点名/密码、
+    DHCP、以太网 ApplyIpSettings、多条带 `%s` 的日志 —— 4096 B 的栈在 S3-ETH 真机上溢出重启
+    （`A stack overflow in task console`，回溯 CORRUPTED 看不出谁）。给救援通道多留栈（现 8192），
+    新增走控制台的长链路时同步核对 `console_cmd_start()` 的栈。
+
 
 ---
 
@@ -356,10 +427,11 @@ scripts/mobile_layout_check.py  手机布局离线校验（本地 mock，不需�
 
 | 层级 | 命令 | 通过标准 |
 |---|---|---|
-| 编译 | `bash scripts/build.sh s3` | `Project build complete` |
+| 编译 | `bash scripts/build.sh s3`（Linux/macOS）· `scripts\build s3 build`（Windows，见 §六）；S3-ETH 变体 `scripts\build s3-eth build` | `Project build complete` |
 | 片上单测 | `cd test_apps && idf.py -B build -p $PORT flash` + 读串口 | **全 PASS / 0 FAIL**，且**单次启动无重启** |
 | HTTP 验收 | `python3 scripts/api_verify.py <设备IP>` | 全通过（含负例：坏 JSON→400、路径穿越→302）；**默认不出纸** |
 | 前端冒烟 | `python3 scripts/web_smoke.py <设备IP>` | 6 页面无 JS 异常 + 画布交互全通过 |
+| 前端纯逻辑 | `node scripts/wifi_connect_test.mjs && node scripts/net_setup_prompt_test.mjs` | 两份全 PASS（不需设备/浏览器；含页面接线断言） |
 | 真机打印 | 串口 `psample` | `整帧 N 字节（logo 已包含）` + `打印完成 (ok=1 fail=0)` |
 | 纸面 | **人眼确认** | 版式/字迹/二维码正确（自动化验证不到的只有这一项） |
 
@@ -383,11 +455,23 @@ bash scripts/build.sh s3 flash           # 整包（含分区表 + SPIFFS 页面
 bash scripts/build.sh s3 appflash        # 只 app + 分区表（**不动 SPIFFS、素材也不受影响**）
 bash scripts/build.sh s3 monitor
 bash scripts/build.sh s3 merge           # 合并出厂 bin
+bash scripts/build.sh s3-eth build       # Waveshare ESP32-S3-ETH（W5500）变体：独立 sdkconfig.eth / build-esp32s3-eth
+
+# Windows（无需激活 ESP-IDF：脚本自己导出环境并校验必须是 v6.1.x；探测不到用 -IdfPath/-ToolsPath 指定）
+scripts\build s3 build                   # = build.sh；首次自动 set-target esp32s3
+scripts\build s3 appflash -p COM5        # 只 app + 分区表
+scripts\build s3 merge-bin               # -> output\lucky-page-esp32s3-<ver>-<ts>.bin
+scripts\build s3 reconfigure             # 新增测试文件后必须跑（铁律 21）
+#   build.cmd 以 -ExecutionPolicy Bypass 启动 build.ps1（仅本次进程，不改系统策略）；
+#   build.ps1 必须是带 BOM 的 UTF-8（PowerShell 5.1 否则按 GBK 解析中文注释报错）
+#   串口/烧录在 Windows 上**尚未真机验证**（本会话无设备）
 
 # 验收
 python3 scripts/api_verify.py 192.168.5.72 [--draw]
 python3 scripts/web_smoke.py 192.168.5.72
 python3 test_apps/run_tests.py           # 片上单测（端口可用 LUCKY_PORT 覆盖）
+node scripts/wifi_connect_test.mjs       # wifi-connect.js 文案纯逻辑（不需设备）
+node scripts/net_setup_prompt_test.mjs   # 配网提示模块 + 9 页接线（不需设备）
 
 # 素材生成
 python3 tools/gen_border.py              # 花纹边框（384×672）
@@ -402,7 +486,9 @@ psample      # 按**当前保存的版式**打一张
 pdemo 1..6   # 装演示版式（1 经典 2 简洁 3 促销 4 并排 5 水印 6 花边）
 ptmpl <json> # 直接装模板（注意：串口行缓冲小，长 JSON 会被截断）
 preceipt ptime prizes gbtest
-wifi [scan|ascan|set <ssid> <pass>|off|disc|on|ap <名>|appass <密码>|ip ...|dhcp]
+wifi [scan|ascan|set <ssid> <pass>|off|disc|on|cancel|ap <名>|appass <密码>|ip ...|dhcp]   # set 连上才保存；cancel 取消/清除失败
+eth [dhcp|ip <ip> <mask> <gw>]   # 以太网状态/配置（仅 S3-ETH 板型；配错静态 IP 连 WiFi 热点改回）
+ethdbg                           # 读 W5500 VERSIONR/PHYCFGR 原始值 + SPI 脚 GPIO 配置（链路排查第一步）
 btbtn        # 抽奖按钮自检（触发电平/去抖/限流/当前电平/统计）
 rstbtn       # 恢复按钮自检（长按阈值/当前电平/幽灵长按拒绝次数/可信性要求）
 httptest [GET|POST|PUT|DELETE] <path>   # 板内自测；断开后唯一通道

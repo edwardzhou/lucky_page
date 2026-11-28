@@ -1,4 +1,8 @@
+---
 dependencies:
   espressif/button: "^4.2.1"
   # ESP-IDF v6 移除了内置 json 组件，cJSON 改由组件管理器提供（迁移指引 release-6.x/6.0/protocols）
   espressif/cjson: "^1.7.19"
+  # W5500 以太网驱动（ESP-IDF v6.1 起从内置组件移除）：仅 S3-ETH 板型（BOARD_TYPE_ETH）编译其代码；
+  # 组件依赖无法按板型条件声明，两个板型都会拉取（specs/2026-11-28-s3-eth.md）
+  espressif/w5500: "^2.0.1"

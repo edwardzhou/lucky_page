@@ -63,15 +63,28 @@ def main():
         browser = p.chromium.launch()
         ctx = browser.new_context(viewport={"width": 1440, "height": 900})
 
+        # 新设备没上传 Logo 时 GET /api/logo 本来就是 404（api_verify 同样视作正常）：
+        # 不能把它记成 API 错误，也不能让浏览器控制台的 "Failed to load resource 404" 冒充 JS 异常
+        #（S3-ETH 新板真机冒烟抓到的误报）。资源级 404 改由 response 事件按 URL 精确判定。
+        try:
+            with urllib.request.urlopen(BASE + "/api/logo", timeout=10) as r:
+                logo_exists = json.loads(r.read().decode() or "{}").get("exists", True)
+        except Exception:
+            logo_exists = False
+        print(f"  Logo: {'已上传' if logo_exists else '未上传（/api/logo 404 视为正常）'}")
+
         print("\n== 页面加载 ==")
         page_objs = {}
         for name in PAGES:
             pg = ctx.new_page()
             errs, bad = [], []
             pg.on("pageerror", lambda e: errs.append(str(e)))
-            pg.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
+            pg.on("console", lambda m: errs.append(m.text)
+                  if m.type == "error" and "Failed to load resource" not in m.text else None)
             pg.on("response", lambda r: bad.append(f"{r.status} {r.url}")
-                  if "/api/" in r.url and r.status >= 400 else None)
+                  if r.status >= 400 and "/api/" in r.url
+                  and not (r.status == 404 and r.url.endswith("/api/logo") and not logo_exists)
+                  else None)
             pg.goto(f"{BASE}/{name}.html", wait_until="domcontentloaded", timeout=30000)
             pg.wait_for_timeout(2500)
             check(f"{name}.html 无 JS 异常", not errs, str(errs[:2]))
@@ -157,6 +170,33 @@ def main():
         ap = wf.inner_text("#apName").strip()
         check("热点名显示", bool(ap) and ap != "—", ap)
         check("已保存网络区块存在", wf.locator("#savedCard").count() == 1)
+        # 配网能力（移植自 esp32-dmx-relay）：模块已加载 + 对话框骨架 + 状态文案走模块
+        check("网络页已加载 wifi-connect.js",
+              wf.evaluate("typeof window.LuckyWifiConnect==='object'"))
+        check("网络页连接对话框存在且默认关闭",
+              wf.evaluate("(()=>{const d=document.getElementById('connDlg');return !!d && !d.open})()"))
+        check("网络页 STA 状态由模块给出（data-cls）",
+              wf.get_attribute("#staStatus", "data-cls") in ("ok", "warn", "bad", ""),
+              str(wf.get_attribute("#staStatus", "data-cls")))
+        check("网络页不引入配网提示模块（本身是配网页）",
+              wf.evaluate("typeof window.NetSetupPrompt==='undefined'"))
+        idx_net = page_objs["index"]
+        check("工作台已加载配网提示模块",
+              idx_net.evaluate("typeof window.NetSetupPrompt==='object'"))
+        # 设备端判定与页面表现必须一致：needs_net_setup=false 时不弹；=true 时弹
+        _, wifi_state = api("/api/wifi")
+        prompted = idx_net.evaluate(
+            "(()=>{const d=document.querySelector('dialog.lp-net-setup');return !!d && d.open})()")
+        check("配网提示与设备 needs_net_setup 一致",
+              wifi_state.get("needs_net_setup") is True or not prompted,
+              f"needs_net_setup={wifi_state.get('needs_net_setup')} 弹出={prompted}")
+        # 以太网卡（S3-ETH 板型）：按 /api/eth 的 enabled 显示/隐藏，不能凭空出现
+        check("网络页有以太网卡容器", wf.locator("#ethCard").count() == 1)
+        _, eth_state = api("/api/eth")
+        eth_visible = wf.is_visible("#ethCard")
+        check("以太网卡显隐与设备一致",
+              eth_visible == bool(eth_state.get("enabled")),
+              f"enabled={eth_state.get('enabled')} visible={eth_visible}")
 
         print("\n== 移动视口 ==")
         mctx = browser.new_context(viewport={"width": 390, "height": 844},

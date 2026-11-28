@@ -21,9 +21,12 @@ file(GLOB LOTTERY_SOURCES "${LOTTERY_DIR}/*.cc")    # Phase 2 起有内容
 file(GLOB PRINTER_SOURCES "${PRINTER_DIR}/*.cc")    # Phase 1 起有内容
 file(GLOB TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.cc")
 
-# WiFi 只取纯逻辑层 wifi_config.cc（驱动层 wifi_manager.cc 依赖 esp_wifi/esp_netif 事件，
-# 不上测试宿主——设计 §8.1b 的"可测部分下沉为纯函数"）
-set(WIFI_SOURCES "${WIFI_DIR}/wifi_config.cc")
+# WiFi 只取纯逻辑层 wifi_config.cc / wifi_connect_error.cc（驱动层 wifi_manager.cc 依赖
+# esp_wifi/esp_netif 事件，不上测试宿主——设计 §8.1b 的"可测部分下沉为纯函数"）。
+# wifi_connect_error.cc：连接失败分类（密码错提示），2026-11-28 移植自 esp32-dmx-relay。
+set(WIFI_SOURCES
+    "${WIFI_DIR}/wifi_config.cc"
+    "${WIFI_DIR}/wifi_connect_error.cc")
 
 # dw_printer 组件源（QR/打印机核心；Task 1.1 起接入）
 set(DWPRINTER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../components/dw_printer")
@@ -49,6 +52,7 @@ set(MAIN_SOURCES
     "${MAIN_DIR}/printer/gbk_table.cc"
     "${MAIN_DIR}/storage/sd_card.cc"
     "${MAIN_DIR}/reset_gesture.cc"
+    "${MAIN_DIR}/network/ethernet.cc"    # 单测宿主=默认板型 → 编译为桩（无以太网），接口形状可测
     "${MAIN_DIR}/settings.cc"
     "${MAIN_DIR}/page_mapping.cc"
     "${MAIN_DIR}/page_adjust.cc"

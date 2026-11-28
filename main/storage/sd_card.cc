@@ -15,7 +15,7 @@
 #include "sdmmc_cmd.h"
 #include "ff.h"
 
-#include "boards/esp32s3_lucky/config.h"
+#include "boards/board_config.h"
 
 #define TAG "SdCard"
 

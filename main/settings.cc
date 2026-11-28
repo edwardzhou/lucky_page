@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "boards/board_config.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_saver.h"
@@ -58,9 +59,11 @@ static const std::vector<IntField>& IntFields() {
         {"pagemode",         &Settings::printer_pagemode_,     0},   // 键 <=14 字符
         {"total_draws",      &Settings::total_draws_,        0},    // 累计开奖（持久化）
         {"printer_baud",     &Settings::printer_baud_,        115200},
-        {"printer_tx_pin",   &Settings::printer_tx_pin_,      9},    // ESP32 TX
-        {"printer_rx_pin",   &Settings::printer_rx_pin_,      10},   // ESP32 RX
-        {"printer_flpin",    &Settings::printer_flow_pin_,    11},   // 打印机 CTS→G11
+        // 打印机引脚可在串口 pswap 后持久化；默认值取**本板**板级宏（曾写死 9/10/11 = lucky 板，
+        // 在 S3-ETH 板上那是 W5500 的 RST/INT/MOSI —— 真机踩到）
+        {"printer_tx_pin",   &Settings::printer_tx_pin_,      (int)PRINTER_TX_PIN},   // ESP32 TX
+        {"printer_rx_pin",   &Settings::printer_rx_pin_,      (int)PRINTER_RX_PIN},   // ESP32 RX
+        {"printer_flpin",    &Settings::printer_flow_pin_,    (int)PRINTER_FLOW_PIN}, // 打印机 CTS
         {"printer_flmod",    &Settings::printer_flow_mode_,   0},    // 0关/1CTS/2RTS/3双向
         {"paper_cols",       &Settings::paper_cols_,          32},
         {"qr_enabled",       &Settings::qr_enabled_,          1},
@@ -70,6 +73,7 @@ static const std::vector<IntField>& IntFields() {
         {"validity_days",    &Settings::validity_days_,       7},
         {"ip_mode",          &Settings::ip_mode_,          0},   // 0=DHCP / 1=静态 IP（学习 artnet）
         {"net_rst_cnt",    &Settings::net_reset_count_,  0},
+        {"eth_dhcp",         &Settings::eth_dhcp_,          1},   // 以太网 1=DHCP / 0=静态（S3-ETH 板型）
     };
     return kFields;
 }
@@ -94,6 +98,9 @@ static const std::vector<StrField>& StrFields() {
         {"st_ip",            &Settings::static_ip_,        ""},   // 静态 IP（键 ≤15）
         {"st_mask",          &Settings::static_mask_,      ""},
         {"st_gw",            &Settings::static_gw_,        ""},
+        {"eth_ip",           &Settings::eth_ip_,          ""},   // 以太网静态 IP（S3-ETH 板型）
+        {"eth_mask",         &Settings::eth_mask_,        "255.255.255.0"},
+        {"eth_gw",           &Settings::eth_gw_,          ""},   // 空 = 自动算
         {"ticket_prefix",     &Settings::ticket_prefix_,     ""},
         {"serial_date",       &Settings::serial_date_,       ""},
         {"shop_name",         &Settings::shop_name_,         "幸运翻页机"},
@@ -264,19 +271,12 @@ std::vector<std::string> Settings::DebugAllKeys() {
 }
 
 void Settings::ResetNetworkConfig() {
-    // 只回"网络"这一组：热点名/密码 + 已保存的 STA 网络与凭据 + IP 模式。
+    // 只回"网络"这一组：热点名/密码 + 已保存的 STA 网络与凭据 + IP 模式 + 以太网 IP 模式。
+    // 字段清单在 ResetNetworkFields()（头文件内联，单测宿主无 NVS 也能测）。
     // 用户在页面上做过的任何内容（奖池/模板/标定/计数）都必须原封不动。
-    ap_ssid_.clear();        // → 默认 lucky-page-XXXX
-    ap_pass_.clear();        // → 默认 12345678
-    ip_mode_ = 0;            // → DHCP
-    static_ip_.clear();
-    static_mask_.clear();
-    static_gw_.clear();
-    wifi_ssid_.clear();      // 忘记当前网络
-    wifi_pass_.clear();
-    wifi_list_.clear();      // 忘记全部已保存网络
+    ResetNetworkFields();
     SaveSync();
-    ESP_LOGW("Settings", "网络配置已恢复默认（热点名/密码 + 已保存网络 + DHCP）；用户数据未改动");
+    ESP_LOGW("Settings", "网络配置已恢复默认（热点名/密码 + 已保存网络 + WiFi/以太网 DHCP）；用户数据未改动");
 }
 
 void Settings::RequestSave() {

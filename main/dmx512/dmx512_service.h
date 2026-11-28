@@ -8,7 +8,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
-#include "boards/esp32s3_lucky/config.h"
+#include "boards/board_config.h"
 
 class DmxOutput;
 class MotionEngine;

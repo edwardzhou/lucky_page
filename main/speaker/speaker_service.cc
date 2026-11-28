@@ -12,8 +12,8 @@
 // ESP-IDF v6：I2S 从老 driver 拆分为独立组件 esp_driver_i2s（头文件路径仍为 driver/*）
 #include "driver/i2s_std.h"
 
-// 板级引脚（boards/esp32s3_lucky/config.h，含冲突 static_assert 护栏）
-#include "boards/esp32s3_lucky/config.h"
+// 板级引脚（boards/board_config.h，含冲突 static_assert 护栏）
+#include "boards/board_config.h"
 
 // EMBED_FILES 产物符号（main/assets/welcome.wav）
 extern "C" const uint8_t welcome_wav_start[] asm("_binary_welcome_wav_start");

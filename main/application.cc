@@ -11,10 +11,11 @@
 #include "esp_spiffs.h"
 #include "nvs_flash.h"
 
-#include "boards/esp32s3_lucky/config.h"
+#include "boards/board_config.h"
 #include "motion/action_delay.h"
 #include "motion/action_group.h"
 #include "motion/action_paging.h"
+#include "network/ethernet.h"
 #include "printer/printer_uart.h"
 #include "speaker/speaker_service.h"
 #include "storage/sd_card.h"
@@ -135,16 +136,23 @@ void Application::InitMotion() {
 void Application::InitPrinter() {
     auto& settings = Settings::GetInstance();
     printer_service_ = std::make_unique<PrinterService>();
-    if (!printer_service_->Init(settings.printer_tx_pin(), settings.printer_rx_pin(),
-                                settings.printer_baud())) {
+    // 打印机引脚来自 NVS（pswap 可改），但 NVS 可能继承自别的板型/固件：必须过本板护栏
+    //（真机：S3-ETH 板沿用了 lucky 板的 9/10/11 = W5500 RST/INT/MOSI，打印会复位网口）
+    const PrinterPins pins = ResolvePrinterPins(settings.printer_tx_pin(), settings.printer_rx_pin(),
+                                                settings.printer_flow_pin());
+    if (pins.overridden) {
+        ESP_LOGW(TAG, "NVS 打印机引脚 TX=G%d RX=G%d CTS=G%d 在本板不可用，改用板级默认 TX=G%d RX=G%d CTS=G%d",
+                 settings.printer_tx_pin(), settings.printer_rx_pin(), settings.printer_flow_pin(),
+                 pins.tx, pins.rx, pins.flow);
+    }
+    if (!printer_service_->Init(pins.tx, pins.rx, settings.printer_baud())) {
         ESP_LOGE(TAG, "[5/7] 打印机初始化失败（继续运行，开奖打印会失败重试）");
     } else {
         printer_service_->SetDoneCallback([this](bool ok) {
             Schedule([this, ok]() { controller_->OnPrintDone(ok); });
         });
         // 流控（默认关；现场用串口 pflow 命令试方向，见 config.h 说明）
-        printer_uart_set_flow(settings.printer_flow_pin(),
-                              (printer_flow_t)settings.printer_flow_mode());
+        printer_uart_set_flow(pins.flow, (printer_flow_t)settings.printer_flow_mode());
         ESP_LOGI(TAG, "[5/7] 打印机服务就绪");
     }
 }
@@ -365,6 +373,9 @@ void Application::Start() {
     } else {
         ESP_LOGW(TAG, "WiFi 未启动，跳过 WebServer（串口命令与抽奖不受影响）");
     }
+    // 以太网（S3-ETH 板型板载 W5500；其它板型为桩直接返回）：必须在 WiFi 之后（复用默认事件循环）。
+    // 拿到 IP 后成为默认路由，链路断开自动回退 WiFi；失败只记日志（规则 7）
+    ethernet::Start();
 
     // 开机欢迎音（I2S 喇叭，2026-10-25）：异步播放不阻塞启动；
     // 喇叭属"锦上添花"：I2S 失败/素材损坏只打日志（SpeakerService 内部降级，规则 7）

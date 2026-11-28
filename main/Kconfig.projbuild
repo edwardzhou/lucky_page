@@ -1,5 +1,21 @@
 menu "lucky-page"
 
+    choice BOARD_TYPE
+        prompt "开发板型号"
+        default BOARD_TYPE_LUCKY
+        depends on IDF_TARGET_ESP32S3
+
+        config BOARD_TYPE_LUCKY
+            bool "ESP32-S3-N16R8 幸运翻页机（仅 WiFi）"
+
+        config BOARD_TYPE_ETH
+            bool "Waveshare ESP32-S3-ETH（板载 W5500 以太网）"
+            help
+                引脚与 lucky 板完全不同（打印机/按钮/喇叭/SD 全部重排，见
+                boards/esp32s3_eth/config.h）。用 scripts/build s3-eth 构建，
+                它使用独立的 sdkconfig.eth，不影响默认板型的 sdkconfig。
+    endchoice
+
     config LUCKY_SKIP_HOMING_ON_BOOT
         bool "跳过开机归零（仅调试）"
         default n

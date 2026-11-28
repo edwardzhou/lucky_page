@@ -120,6 +120,37 @@ check("时间已同步（WiFi 联通后 SNTP 生效）", wifi.get("time_synced")
       f"time_synced={wifi.get('time_synced')}")
 check("STA 已连接", wifi.get("sta_connected") is True, f"sta_connected={wifi.get('sta_connected')}")
 check("无遗留断开原因", wifi.get("last_reason") == "none", f"last_reason={wifi.get('last_reason')}")
+
+print("\n③b 以太网（S3-ETH 板型 /api/eth；无以太网的板 enabled=false）")
+code, data, _ = call("GET", "/api/eth")
+eth = json.loads(data) if code == 200 else {}
+check("GET /api/eth → 200 且含 enabled/link_up/use_dhcp/ip/netmask/gw/static_*",
+      code == 200 and all(k in eth for k in ("enabled", "link_up", "use_dhcp", "ip", "netmask", "gw",
+                                              "static_ip", "static_netmask", "static_gw")),
+      f"HTTP {code}: {str(data)[:120]}")
+eth_up = bool(eth.get("enabled") and eth.get("link_up") and eth.get("ip"))
+check("有线已通时 needs_net_setup 必为 false（不再催配 WiFi）",
+      (not eth_up) or wifi.get("needs_net_setup") is False,
+      f"eth_up={eth_up} needs_net_setup={wifi.get('needs_net_setup')}")
+expect_status("POST /api/eth 坏 JSON → 400", "POST", "/api/eth", 400, "{not json")
+expect_status("POST /api/eth use_dhcp 非 bool → 400", "POST", "/api/eth", 400, '{"use_dhcp":"yes"}')
+expect_status("POST /api/eth 静态缺 static_ip → 400", "POST", "/api/eth", 400, '{"use_dhcp":false}')
+if eth.get("enabled"):
+    # 校验负例：掩码不连续 / 网关跨网段 → 400 且**不落库**（不会动当前网络，安全）
+    expect_status("POST /api/eth 掩码不连续 → 400", "POST", "/api/eth", 400,
+                  json.dumps({"use_dhcp": False, "static_ip": "192.168.1.50", "static_netmask": "255.0.255.0"}))
+    expect_status("POST /api/eth 网关跨网段 → 400", "POST", "/api/eth", 400,
+                  json.dumps({"use_dhcp": False, "static_ip": "192.168.1.50",
+                              "static_netmask": "255.255.255.0", "static_gw": "192.168.2.1"}))
+    code2, data2, _ = call("GET", "/api/eth")
+    eth2 = json.loads(data2) if code2 == 200 else {}
+    check("负例未改动以太网配置",
+          eth2.get("use_dhcp") == eth.get("use_dhcp") and eth2.get("static_ip") == eth.get("static_ip"),
+          f"{eth.get('use_dhcp')}/{eth.get('static_ip')} → {eth2.get('use_dhcp')}/{eth2.get('static_ip')}")
+    print("   ⏭ 已跳过：POST /api/eth 真切静态 IP / DHCP（会改变可达性，走串口 eth 命令验证）")
+    SKIPPED.append("③b POST /api/eth 真实切换（改变可达性，串口 eth dhcp / eth ip 验证）")
+else:
+    expect_status("无以太网的板 POST /api/eth → 400", "POST", "/api/eth", 400, json.dumps({"use_dhcp": True}))
 lap = None
 code, data, _ = call("GET", "/api/lottery/status")
 if code == 200:
@@ -289,6 +320,63 @@ if w0.get("ap_ssid"):
                   json.dumps({"ap_ssid": "x" * 32}))
     expect_status("PUT /api/wifi/ap 含控制字符 → 400", "PUT", "/api/wifi/ap", 400,
                   json.dumps({"ap_ssid": "bad\u0001name"}))
+
+print("\n⑤d 配网能力（移植自 esp32-dmx-relay：连上才保存 / 失败分类 / 首次提示；只测负例与不改状态项）")
+code, data, _ = call("GET", "/api/wifi")
+w = json.loads(data) if code == 200 else {}
+PROVISION_KEYS = ("needs_net_setup", "connect_pending", "connect_target", "connect_error",
+                  "connect_error_reason", "last_error", "last_error_reason")
+check("GET /api/wifi 含配网字段", all(k in w for k in PROVISION_KEYS), f"keys={sorted(w.keys())}")
+check("配网字段类型正确",
+      isinstance(w.get("needs_net_setup"), bool) and isinstance(w.get("connect_pending"), bool)
+      and isinstance(w.get("connect_target"), str) and isinstance(w.get("connect_error"), str)
+      and isinstance(w.get("connect_error_reason"), int),
+      f"{ {k: type(w.get(k)).__name__ for k in PROVISION_KEYS} }")
+check("needs_net_setup 与状态一致（已保存或已连接 → 不提示）",
+      w.get("needs_net_setup") is (not w.get("configured") and not w.get("sta_connected")),
+      f"needs_net_setup={w.get('needs_net_setup')} configured={w.get('configured')} connected={w.get('sta_connected')}")
+check("connect_error / last_error 取值合法",
+      w.get("connect_error") in ("", "not_found", "auth", "timeout", "other", "dhcp")
+      and w.get("last_error") in ("", "not_found", "auth", "timeout", "other", "dhcp"),
+      f"connect_error={w.get('connect_error')!r} last_error={w.get('last_error')!r}")
+if w.get("sta_connected"):
+    check("已连接时：无进行中连接、无失败结果",
+          w.get("connect_pending") is False and w.get("connect_error") == "" and w.get("last_error") == "",
+          f"pending={w.get('connect_pending')} err={w.get('connect_error')!r} last={w.get('last_error')!r}")
+    # 已连接时提交新网络：必须被拒且**不动任何状态**（否则会把当前连接掐断）
+    code, body, _ = call("PUT", "/api/wifi",
+                         json.dumps({"ssid": "lucky-verify-no-such-ap", "password": "12345678"}))
+    check("⭐ 已连接时 PUT /api/wifi → 400 且提示先断开",
+          code == 400 and "断开" in body.decode("utf-8", "replace"), f"HTTP {code}: {body[:120]!r}")
+    code, data2, _ = call("GET", "/api/wifi")
+    w2 = json.loads(data2) if code == 200 else {}
+    check("被拒后仍连接、已保存列表未变",
+          w2.get("sta_connected") is True and w2.get("saved") == w.get("saved"),
+          f"connected={w2.get('sta_connected')}")
+    check("被拒的网络没有进入已保存列表（连上才保存）",
+          all(n.get("ssid") != "lucky-verify-no-such-ap" for n in (w2.get("saved") or [])))
+if not w.get("connect_pending"):
+    expect_status("POST /api/wifi/cancel 坏 JSON → 400", "POST", "/api/wifi/cancel", 400, "{not json")
+    code, body, _ = call("POST", "/api/wifi/cancel")    # 空体：无进行中 → 只清除上次失败结果
+    check("POST /api/wifi/cancel（空体）→ 200", code == 200, f"HTTP {code}: {body[:80]!r}")
+expect_status("POST /api/wifi/promote 缺 ssid → 400", "POST", "/api/wifi/promote", 400, "{}")
+expect_status("POST /api/wifi/promote 坏 JSON → 400", "POST", "/api/wifi/promote", 400, "{not json")
+expect_status("POST /api/wifi/promote 未保存的 SSID → 400", "POST", "/api/wifi/promote", 400,
+              json.dumps({"ssid": "lucky-verify-not-saved"}))
+for js, marker in (("/wifi-connect.js", "LuckyWifiConnect"), ("/net-setup-prompt.js", "NetSetupPrompt")):
+    code, data, hdr = call("GET", js, allow_redirect=False)
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)
+    ctype = hdr.get("Content-Type", "")
+    check(f"GET {js} → 200 且是模块本体（未被 302 回首页）",
+          code == 200 and "javascript" in ctype.lower() and marker in text, f"HTTP {code} {ctype}")
+code, data, _ = call("GET", "/wifi.html")
+page = data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)
+check("/wifi.html 含连接对话框与模块引用",
+      'id="connDlg"' in page and "./wifi-connect.js" in page and "/api/wifi/cancel" in page
+      and "/api/wifi/promote" in page)
+code, data, _ = call("GET", "/index.html")
+page = data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)
+check("/index.html 引入配网提示模块", "./net-setup-prompt.js" in page)
 
 # —— 静态 IP：只测校验负例（正例应用会改 IP，改由串口验证，避免自失联）——
 expect_status("PUT /api/wifi/ip 坏 IP → 400", "PUT", "/api/wifi/ip", 400,

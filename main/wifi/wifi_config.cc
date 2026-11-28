@@ -195,20 +195,81 @@ std::string WifiScanListToJson(const std::vector<WifiScanEntry>& list) {
 }
 
 std::string WifiStatusToJson(const WifiStatusSnapshot& s) {
-    char buf[512];
+    // ⚠ 缓冲按"最坏情况"留足：connect_target 33 字节、每个字符最多转义成 6 字节（\u00XX）
+    char buf[768];
     snprintf(buf, sizeof(buf),
              "{\"configured\":%s,\"sta_connected\":%s,\"mode\":\"%s\",\"ssid\":\"%s\","
              "\"ip\":\"%s\",\"netmask\":\"%s\",\"rssi\":%d,\"bars\":%u,\"ap_clients\":%u,"
              "\"sta_state\":\"%s\",\"time_synced\":%s,\"last_reason\":\"%s\","
-             "\"ap_up\":%s,\"ap_ssid\":\"%s\",\"ap_channel\":%u}",
+             "\"ap_up\":%s,\"ap_ssid\":\"%s\",\"ap_channel\":%u,"
+             // 用户发起的那次连接：进行中 / 目标 / 失败分类 / 原因码（均不含密码）
+             "\"connect_pending\":%s,\"connect_target\":\"%s\",\"connect_error\":\"%s\","
+             "\"connect_error_reason\":%d,"
+             // 后台重连的失败分类：由最近断开原因派生（不另存，避免两处打架）+ 原因码数字
+             "\"last_error\":\"%s\",\"last_error_reason\":%u}",
              s.configured ? "true" : "false", s.sta_connected ? "true" : "false",
              s.mode_is_apsta ? "APSTA" : "AP", JsonEscape(s.ssid).c_str(), s.ip, s.netmask,
              (int)s.rssi,
              (unsigned)WifiRssiToBars(s.rssi), (unsigned)s.ap_clients,
              WifiStaStateName((WifiStaState)s.sta_state), s.time_synced ? "true" : "false",
              WifiStatusReasonText(s.last_disconnect_reason), s.ap_up ? "true" : "false",
-             JsonEscape(s.ap_ssid).c_str(), (unsigned)s.ap_channel);
-    return buf;
+             JsonEscape(s.ap_ssid).c_str(), (unsigned)s.ap_channel,
+             s.connect_pending ? "true" : "false", JsonEscape(s.connect_target).c_str(),
+             WifiConnectErrorName((WifiConnectError)s.connect_error), (int)s.connect_error_reason,
+             WifiConnectErrorName(ClassifyWifiDisconnect(s.last_disconnect_reason, false)),
+             (unsigned)s.last_disconnect_reason);
+    return std::string(buf);
+}
+
+bool NeedsNetSetup(bool wifi_capable, bool configured, bool connected) {
+    if (!wifi_capable) return false;   // WiFi 没起来（硬件/驱动异常）：不引导
+    if (configured) return false;      // 已保存过：连不上由状态卡处理，不反复弹窗
+    if (connected) return false;       // 已连接：无需提示
+    return true;
+}
+
+bool NeedsNetSetup(bool wifi_capable, bool configured, bool connected, bool eth_up) {
+    if (eth_up) return false;          // 有线已通：设备已联网，不再催配 WiFi
+    return NeedsNetSetup(wifi_capable, configured, connected);
+}
+
+bool Ipv4DefaultGateway(const std::string& ip, const std::string& mask, std::string* out) {
+    uint32_t a = 0, m = 0;
+    if (!ParseIpv4(ip, &a) || !ParseIpv4(mask, &m)) return false;
+    const uint32_t inv = ~m;
+    if (m == 0 || (inv & (inv + 1)) != 0) return false;   // 掩码必须是连续的 1
+    if (out == nullptr) return true;
+    const uint32_t gw = (a & m) | 1;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", (unsigned)((gw >> 24) & 0xFF),
+             (unsigned)((gw >> 16) & 0xFF), (unsigned)((gw >> 8) & 0xFF), (unsigned)(gw & 0xFF));
+    *out = buf;
+    return true;
+}
+
+bool ResolveEthStaticConfig(const std::string& ip, const std::string& mask, const std::string& gw,
+                            std::string* out_mask, std::string* out_gw, std::string* error) {
+    if (error) error->clear();
+    if (ip.empty()) {
+        if (error) *error = "IP 地址不能为空";
+        return false;
+    }
+    const std::string m = mask.empty() ? "255.255.255.0" : mask;
+    std::string g = gw;
+    if (g.empty()) {
+        if (!Ipv4DefaultGateway(ip, m, &g)) {
+            if (error) *error = "子网掩码不合法（必须是连续的 1，如 255.255.255.0）";
+            return false;
+        }
+    }
+    const std::string verr = ValidateStaticIp(ip, m, g);
+    if (!verr.empty()) {
+        if (error) *error = verr;
+        return false;
+    }
+    if (out_mask) *out_mask = m;
+    if (out_gw) *out_gw = g;
+    return true;
 }
 
 std::string SettingsSummaryForLog() {

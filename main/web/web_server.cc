@@ -35,6 +35,7 @@
 #include "printer/receipt_layout.h"
 #include "printer/receipt_render.h"
 #include "printer/receipt_template.h"
+#include "network/ethernet.h"
 #include "settings.h"
 #include "wifi/wifi_config.h"
 #include "wifi/wifi_manager.h"
@@ -1179,6 +1180,12 @@ esp_err_t WebServer::WifiGetHandler(httpd_req_t* req) {
     // 密码绝不回显：只告知"是否自定义"（强制规则 9）
     cJSON_AddBoolToObject(extra, "ap_pass_custom", !s.ap_pass().empty());
     cJSON_AddBoolToObject(extra, "user_disconnected", wifi_manager::IsUserDisconnected());
+    // 未配网提示：设备端统一判定（NeedsNetSetup），页面只负责展示（net-setup-prompt.js）。
+    // WiFi 已起来 + 从未保存网络 + 未连接 → 提示；查 /api/wifi 而非 /api/status，
+    // 因为 /api/status 走主线程（抽奖期间会被挡住）。有线（S3-ETH 以太网）已通则不提示。
+    cJSON_AddBoolToObject(extra, "needs_net_setup",
+                          NeedsNetSetup(wifi_manager::IsUp(), snap.configured, snap.sta_connected,
+                                        ethernet::LinkUp()));
     // 网络复位证据（次数 + 时间），便于排查"没人按却被复位"
     cJSON_AddNumberToObject(extra, "net_reset_count", s.net_reset_count());
     cJSON_AddNumberToObject(extra, "net_reset_epoch", (double)s.net_reset_epoch());
@@ -1366,18 +1373,146 @@ esp_err_t WebServer::WifiPutHandler(httpd_req_t* req) {
     std::string verr = ValidateWifiCredentials(s_ssid, s_pass);
     if (!verr.empty()) return SendError(req, verr);
 
-    // 保存 + 发起连接在主线程（Settings 归主线程所有）
+    // 发起连接在主线程。⚠ 语义（2026-11-28 起，移植自 esp32-dmx-relay）：**连上才保存** ——
+    // 密码错的凭据不会落盘，也不会在重启后被反复自动重试；结果由 GET /api/wifi 的
+    // connect_pending / connect_error / connect_error_reason / connect_target 轮询。
+    // 已连接或连接在途时 ConnectTo 返回 false（400 带原因），不动任何状态。
     struct Ctx {
         bool ok = false;
         std::string err;
     };
     auto ctx = std::make_shared<Ctx>();
     MainSync([ctx, s_ssid, s_pass]() -> std::string {
-        ctx->ok = wifi_manager::ApplySta(s_ssid, s_pass, &ctx->err);
+        ctx->ok = wifi_manager::ConnectTo(s_ssid, s_pass, &ctx->err);
         return ctx->ok ? "ok" : "fail";
     });
     if (!ctx->ok) return SendError(req, ctx->err.empty() ? "连接发起失败" : ctx->err, 400);
-    return SendJson(req, "{\"status\":\"connecting\"}");
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddStringToObject(out, "status", "connecting");
+    cJSON_AddBoolToObject(out, "connect_pending", true);
+    cJSON_AddStringToObject(out, "connect_target", s_ssid.c_str());
+    return SendJson(req, JsonDump(out));
+}
+
+// POST /api/wifi/cancel —— 取消进行中的连接；没有进行中的则清除上一次失败结果（对话框「关闭」）
+esp_err_t WebServer::WifiCancelHandler(httpd_req_t* req) {
+    std::string body = ReadBody(req);
+    if (!body.empty()) {   // 允许空体；非空则必须是合法 JSON（与全站"坏 JSON → 400"一致）
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (root == nullptr) return SendError(req, "JSON 解析失败");
+        cJSON_Delete(root);
+    }
+    struct Ctx {
+        bool ok = false;
+    };
+    auto ctx = std::make_shared<Ctx>();
+    MainSync([ctx]() -> std::string {
+        ctx->ok = wifi_manager::CancelConnect();
+        return "ok";
+    });
+    if (!ctx->ok) return SendError(req, "取消失败");
+    return SendJson(req, "{\"status\":\"ok\"}");
+}
+
+// POST /api/wifi/promote —— 把已保存网络提到最前（纯重排：不要密码、已连接时不打断连接）。
+// 原「优先」走 PUT /api/wifi 重新提交密码；PUT 改为"连上才保存"并在已连接时拒绝后，
+// 重排必须有自己的接口。
+esp_err_t WebServer::WifiPromoteHandler(httpd_req_t* req) {
+    std::string body = ReadBody(req);
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) return SendError(req, "JSON 解析失败");
+    cJSON* jssid = cJSON_GetObjectItem(root, "ssid");
+    if (!cJSON_IsString(jssid) || jssid->valuestring == nullptr || jssid->valuestring[0] == '\0') {
+        cJSON_Delete(root);
+        return SendError(req, "缺少 ssid");
+    }
+    const std::string ssid = jssid->valuestring;
+    cJSON_Delete(root);
+    struct Ctx {
+        bool ok = false;
+        std::string err;
+    };
+    auto ctx = std::make_shared<Ctx>();
+    MainSync([ctx, ssid]() -> std::string {
+        ctx->ok = wifi_manager::PromoteSaved(ssid, &ctx->err);
+        return ctx->ok ? "ok" : "fail";
+    });
+    if (!ctx->ok) return SendError(req, ctx->err.empty() ? "设置优先级失败" : ctx->err, 400);
+    return SendJson(req, "{\"status\":\"ok\"}");
+}
+
+// ============================ 以太网（S3-ETH 板型）============================
+// GET /api/eth —— 状态与持久化配置；没有以太网的板 enabled:false（页面据此隐藏整卡）
+esp_err_t WebServer::EthGetHandler(httpd_req_t* req) {
+    const auto st = ethernet::Status();
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "enabled", st.enabled);
+    cJSON_AddBoolToObject(root, "link_up", st.link_up);
+    cJSON_AddBoolToObject(root, "use_dhcp", st.use_dhcp);
+    cJSON_AddStringToObject(root, "ip", st.ip.c_str());
+    cJSON_AddStringToObject(root, "netmask", st.netmask.c_str());
+    cJSON_AddStringToObject(root, "gw", st.gw.c_str());
+    cJSON_AddStringToObject(root, "static_ip", st.static_ip.c_str());
+    cJSON_AddStringToObject(root, "static_netmask", st.static_mask.c_str());
+    cJSON_AddStringToObject(root, "static_gw", st.static_gw.c_str());
+    return SendJson(req, JsonDump(root));
+}
+
+// POST /api/eth —— {"use_dhcp":true} 或 {use_dhcp:false, static_ip, static_netmask?, static_gw?}
+// 校验（掩码连续 1、网关同网段）通过才落库并立即应用；配错 → 400 且不落库。
+// ⚠ 设静态 IP 时 esp_netif_set_ip_info 可能短暂重置网络，当前 HTTP 连接被断开属正常现象（用新地址重访）。
+esp_err_t WebServer::EthPostHandler(httpd_req_t* req) {
+    std::string body = ReadBody(req);
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) return SendError(req, "JSON 解析失败");
+    cJSON* jdhcp = cJSON_GetObjectItem(root, "use_dhcp");
+    if (!cJSON_IsBool(jdhcp)) {
+        cJSON_Delete(root);
+        return SendError(req, "use_dhcp 必须是 bool");
+    }
+    const bool dhcp = cJSON_IsTrue(jdhcp);
+    std::string ip, mask, gw;
+    if (!dhcp) {
+        cJSON* jip = cJSON_GetObjectItem(root, "static_ip");
+        cJSON* jmask = cJSON_GetObjectItem(root, "static_netmask");
+        cJSON* jgw = cJSON_GetObjectItem(root, "static_gw");
+        ip = (cJSON_IsString(jip) && jip->valuestring) ? jip->valuestring : "";
+        mask = (cJSON_IsString(jmask) && jmask->valuestring) ? jmask->valuestring : "";
+        gw = (cJSON_IsString(jgw) && jgw->valuestring) ? jgw->valuestring : "";
+        if (ip.empty()) {
+            cJSON_Delete(root);
+            return SendError(req, "静态 IP 模式需要 static_ip");
+        }
+    }
+    cJSON_Delete(root);
+    if (!ethernet::Supported()) return SendError(req, "本板没有以太网", 400);
+
+    // 写 Settings 归主线程；校验在 SetStaticIp 内（失败不落库）
+    struct Ctx {
+        bool ok = false;
+        bool applied = false;
+        std::string err;
+    };
+    auto ctx = std::make_shared<Ctx>();
+    MainSync([ctx, dhcp, ip, mask, gw]() -> std::string {
+        ctx->applied = dhcp ? ethernet::UseDhcp(&ctx->err)
+                            : ethernet::SetStaticIp(ip, mask, gw, &ctx->err);
+        ctx->ok = ctx->err.empty();
+        return "ok";
+    });
+    if (!ctx->ok) return SendError(req, ctx->err.empty() ? "设置失败" : ctx->err, 400);
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddBoolToObject(out, "ok", true);
+    cJSON_AddBoolToObject(out, "applied", ctx->applied);
+    cJSON_AddBoolToObject(out, "use_dhcp", dhcp);
+    if (!dhcp) {
+        // 回实际生效值（掩码/网关可能被补默认）
+        const auto st = ethernet::Status();
+        cJSON_AddStringToObject(out, "static_ip", st.static_ip.c_str());
+        cJSON_AddStringToObject(out, "static_netmask", st.static_mask.c_str());
+        cJSON_AddStringToObject(out, "static_gw", st.static_gw.c_str());
+    }
+    return SendJson(req, JsonDump(out));
 }
 
 esp_err_t WebServer::WifiDeleteHandler(httpd_req_t* req) {
@@ -1712,6 +1847,10 @@ bool WebServer::Start() {
         {"/api/wifi/ip", HTTP_PUT, WifiIpPutHandler, nullptr},
         {"/api/wifi/disconnect", HTTP_POST, WifiDisconnectHandler, nullptr},
         {"/api/wifi/reconnect", HTTP_POST, WifiReconnectHandler, nullptr},
+        {"/api/wifi/cancel", HTTP_POST, WifiCancelHandler, nullptr},
+        {"/api/wifi/promote", HTTP_POST, WifiPromoteHandler, nullptr},
+        {"/api/eth", HTTP_GET, EthGetHandler, nullptr},
+        {"/api/eth", HTTP_POST, EthPostHandler, nullptr},
         {"/api/prizes", HTTP_GET, PrizesGetHandler, nullptr},
         {"/api/prizes", HTTP_PUT, PrizesPutHandler, nullptr},
         {"/api/prizes/reset-stock", HTTP_POST, PrizesResetStockHandler, nullptr},

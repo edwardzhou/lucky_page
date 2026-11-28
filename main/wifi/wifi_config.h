@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "wifi/wifi_connect_error.h"
+
 /// WiFi 工作模式（设计 §8.1b）
 enum class WifiMode {
     kApOnly,   ///< 仅 AP（未配置 SSID）
@@ -44,6 +46,13 @@ struct WifiStatusSnapshot {
     char ssid[33] = {};           ///< 已配置（STA 要连）的 SSID
     char ip[16] = {};             ///< STA 拿到的 IPv4 点分十进制
     char netmask[16] = {};        ///< STA 子网掩码（状态行展示用，学习 artnet）
+    // ---- 用户发起的连接（PUT /api/wifi → ConnectTo）的结果（移植自 esp32-dmx-relay）----
+    // 语义：这是"那一次"的冻结结果，后台重连**不会覆盖**它（否则 1 秒后就被旧网络的失败刷掉）；
+    // 后台重连的失败由 last_disconnect_reason 派生成 JSON 的 last_error。
+    bool connect_pending = false;      ///< 进行中
+    uint8_t connect_error = 0;         ///< WifiConnectError（POD 里用整型）
+    int16_t connect_error_reason = 0;  ///< 驱动断开原因码（0 = 非 WiFi 层失败）
+    char connect_target[33] = {};      ///< 目标 SSID（**不是密码**，可在接口/日志出现）
 };
 
 /// 扫描结果条目
@@ -76,6 +85,24 @@ std::string ValidateApPassword(const std::string& pass);
 /// 返回空串 = 通过；否则中文原因。
 std::string ValidateStaticIp(const std::string& ip, const std::string& mask,
                              const std::string& gateway);
+
+/// 未配网提示判定（移植自 esp32-dmx-relay 的 net_setup.h；页面弹窗的唯一策略来源）。
+/// 只要「有 WiFi 能力 + 从未保存网络 + 未连接」就提示；已保存但连不上由状态卡的失败提示处理，
+/// 不在每次进页面时打扰。
+bool NeedsNetSetup(bool wifi_capable, bool configured, bool connected);
+
+/// 同上，但有线已通（S3-ETH 板型以太网拿到 IP）就不再催配 WiFi：抽奖机走有线即可用。
+bool NeedsNetSetup(bool wifi_capable, bool configured, bool connected, bool eth_up);
+
+/// 默认网关 = (ip & mask) | 1（以太网静态 IP 省略网关时自动算）。
+/// ip/mask 非法或掩码不是连续的 1 → 返回 false 且**不改 *out**。
+bool Ipv4DefaultGateway(const std::string& ip, const std::string& mask, std::string* out);
+
+/// 以太网静态 IP 配置解析：掩码空 → 255.255.255.0；网关空 → 自动算；再走 ValidateStaticIp
+/// （掩码连续 1、网关同网段、网关≠本机 —— "配错就失联"必须在接口层拦掉）。
+/// 返回 false 时 *error 为中文原因；返回 true 时 *out_mask / *out_gw 为最终生效值。
+bool ResolveEthStaticConfig(const std::string& ip, const std::string& mask, const std::string& gw,
+                            std::string* out_mask, std::string* out_gw, std::string* error);
 
 /// 模式决策：无 SSID → AP-only；有 SSID → APSTA
 WifiMode WifiDecideMode(const std::string& ssid);
@@ -139,7 +166,9 @@ std::string WifiSavedListToJson(const std::vector<WifiSavedNetwork>& list);
 /// JSON → 列表（含密码；解析失败返回空并写 *error）
 std::vector<WifiSavedNetwork> WifiSavedListFromJson(const std::string& json, std::string* error);
 
-/// 状态 → JSON。**绝不包含密码字段**（安全要求，有测试锁定）
+/// 状态 → JSON。**绝不包含密码字段**（安全要求，有测试锁定）。
+/// 含 connect_pending / connect_target / connect_error / connect_error_reason，
+/// 以及由 last_disconnect_reason 派生的 last_error（后台重连的失败分类）。
 std::string WifiStatusToJson(const WifiStatusSnapshot& s);
 
 /// Settings 打印摘要（供日志用）。**不得包含密码明文**（有测试锁定）

@@ -45,6 +45,12 @@ private:
     static esp_err_t WifiReconnectHandler(httpd_req_t* req);
     static esp_err_t WifiPutHandler(httpd_req_t* req);
     static esp_err_t WifiDeleteHandler(httpd_req_t* req);
+    // 配网能力（移植自 esp32-dmx-relay）：取消连接 / 清除失败；已保存网络纯重排
+    static esp_err_t WifiCancelHandler(httpd_req_t* req);
+    static esp_err_t WifiPromoteHandler(httpd_req_t* req);
+    // 以太网（S3-ETH 板型）：状态 / DHCP 与静态 IP（无以太网的板 GET 回 enabled:false，POST 400）
+    static esp_err_t EthGetHandler(httpd_req_t* req);
+    static esp_err_t EthPostHandler(httpd_req_t* req);
 
     // ---- 奖池/页数/标定 ----
     static esp_err_t PrizesGetHandler(httpd_req_t* req);

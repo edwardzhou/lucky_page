@@ -16,7 +16,13 @@ dependencies:
     source:
       path: ../managed_components/espressif__cmake_utilities
       type: local
-    version: 1.1.1
+    version: 1.4.1
+  espressif/wiznet_common:
+    dependencies: []
+    source:
+      path: ../managed_components/espressif__wiznet_common
+      type: local
+    version: 1.1.0
   idf:
     source:
       type: idf
@@ -25,7 +31,8 @@ direct_dependencies:
 - espressif/button
 - espressif/cjson
 - espressif/cmake_utilities
+- espressif/wiznet_common
 - idf
-manifest_hash: 3df0f4e9159b8f8eedcf668732e37940f64026abcded9abd9a78ef53c994f70a
+manifest_hash: 6409e7177b84b1c311ee55866480cd7b631ac1e2a9e4ea8fe44d9716a007a3f1
 target: esp32s3
 version: 3.0.0

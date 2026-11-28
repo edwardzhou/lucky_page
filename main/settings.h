@@ -118,6 +118,15 @@ public:
     void set_static_mask(const std::string& v) { static_mask_ = v; }
     const std::string& static_gw() const { return static_gw_; }
     void set_static_gw(const std::string& v) { static_gw_ = v; }
+    // 以太网（S3-ETH 板型，W5500）：1=DHCP / 0=静态；静态三项在 eth_dhcp_==0 时生效
+    int eth_dhcp() const { return eth_dhcp_; }
+    void set_eth_dhcp(int v) { eth_dhcp_ = v ? 1 : 0; }
+    const std::string& eth_ip() const { return eth_ip_; }
+    void set_eth_ip(const std::string& v) { eth_ip_ = v; }
+    const std::string& eth_mask() const { return eth_mask_; }
+    void set_eth_mask(const std::string& v) { eth_mask_ = v; }
+    const std::string& eth_gw() const { return eth_gw_; }
+    void set_eth_gw(const std::string& v) { eth_gw_ = v; }
     const std::string& receipt_tmpl() const { return receipt_tmpl_; }
     void set_receipt_tmpl(const std::string& v) { receipt_tmpl_ = v; }
     const std::string& tmpl_canvas() const { return tmpl_canvas_; }
@@ -163,12 +172,31 @@ public:
     Settings(const Settings&) = delete;
     Settings& operator=(const Settings&) = delete;
 
-    /// 恢复**网络相关**默认配置（硬件恢复按钮 / 串口 wifi resetnet 用）。
+    /// 恢复**网络相关**默认配置（硬件恢复按钮 / 串口 wifi resetnet 用）= 复位内存字段 + 立即落盘。
     ///
     /// ⚠ 只允许动这几项：ap_ssid / ap_pass / ip_mode / st_ip / st_mask / st_gw /
-    ///   wifi_ssid / wifi_pass / wifi_list。**绝不许碰用户数据**（奖池、三种小票模板、
-    ///   标定偏移、累计开奖数、票号、店铺名…）—— 有单测用哨兵值锁死这条不变量。
+    ///   wifi_ssid / wifi_pass / wifi_list / eth_dhcp / eth_ip / eth_mask / eth_gw。
+    ///   **绝不许碰用户数据**（奖池、三种小票模板、标定偏移、累计开奖数、票号、店铺名…）
+    ///   —— 有单测用哨兵值锁死这条不变量。
     void ResetNetworkConfig();
+
+    /// 只复位网络字段的内存值（不落盘）。单测宿主无 NVS 时只测这一半；
+    /// `ResetNetworkConfig()` = 本函数 + `SaveSync()`。
+    void ResetNetworkFields() {
+        ap_ssid_.clear();        // → 默认 lucky-page-XXXX
+        ap_pass_.clear();        // → 默认 12345678
+        ip_mode_ = 0;            // → DHCP
+        static_ip_.clear();
+        static_mask_.clear();
+        static_gw_.clear();
+        wifi_ssid_.clear();      // 忘记当前网络
+        wifi_pass_.clear();
+        wifi_list_.clear();      // 忘记全部已保存网络
+        eth_dhcp_ = 1;           // 以太网也回 DHCP（"网络配置全部回默认"）
+        eth_ip_.clear();
+        eth_mask_ = "255.255.255.0";
+        eth_gw_.clear();
+    }
 
     /// 字段表全部 key（防复发单测用：断言每个 ≤ NVS_KEY_LEN_MAX-1）
     static std::vector<std::string> DebugAllKeys();
@@ -206,6 +234,8 @@ private:
     // 网络恢复默认的持久化证据（排查"没人按却被清"这类事故：看次数与时间）
     int net_reset_count_ = 0;     // 复位次数
     int64_t net_reset_epoch_ = 0; // 上次复位时间（epoch 秒）
+    // ---- 以太网（S3-ETH 板型，W5500；WiFi 板型保留字段但不生效）----
+    int eth_dhcp_ = 1;            // 1=DHCP / 0=静态 IP
 
     // ---- 字符串字段 ----
     std::string prize_pool_;            // JSON（设计 §7.2）
@@ -218,6 +248,9 @@ private:
     std::string static_ip_;   // 静态 IP（ip_mode_==1 时生效）
     std::string static_mask_; // 子网掩码
     std::string static_gw_;   // 网关
+    std::string eth_ip_;      // 以太网静态 IP（eth_dhcp_==0 时生效）
+    std::string eth_mask_ = "255.255.255.0";
+    std::string eth_gw_;      // 空 = 自动算 (ip & mask) | 1
     std::string ticket_prefix_;
     std::string serial_date_;
     std::string shop_name_ = "幸运翻页机";
