@@ -55,6 +55,13 @@ static_assert(PRINTER_TX_PIN != PRINTER_RX_PIN, "打印机 TX/RX 不能同脚");
 // ===== 红外接收（保留，RMT） =====
 #define IR_RECEIVER_GPIO     GPIO_NUM_3
 
+// ===== 红外避障模块（物体经过计数，2026-11-28；用户指定接线）=====
+// LM393 比较器数字输出：检测到遮挡拉低（极性/最短遮挡/合并窗口见 board_common.h）。
+// 与上面的 IR_RECEIVER_GPIO（G3，遥控接收"预留"、从未实现）不是一回事，不要合并。
+// 选 G2：非 strapping（避开 G0/3/45/46）、无板上外设、无 USB/Flash/PSRAM 复用。
+#define IR_OBSTACLE_GPIO     GPIO_NUM_2
+// （冲突断言放在恢复按钮定义之后 —— 断言里要用到 RESET_BUTTON_GPIO）
+
 // ===== 恢复默认配置按钮（2026-10-10）=====
 // 上拉输入、按下为低电平、**长按 5 秒**触发"恢复网络默认配置"（AP 名/AP 密码/已保存网络/IP 模式）。
 // 选 GPIO5 的理由：非 strapping（避开 G0/G3/G45/G46）、无板上外设、无 USB/Flash/PSRAM 复用
@@ -74,6 +81,20 @@ static_assert(RESET_BUTTON_GPIO != GPIO_NUM_19 && RESET_BUTTON_GPIO != GPIO_NUM_
 static_assert(RESET_BUTTON_GPIO != GPIO_NUM_43 && RESET_BUTTON_GPIO != GPIO_NUM_44,
               "恢复按钮禁止占用 G43/G44（板载 USB-UART 桥）");
 
+// 红外避障脚（G2）冲突护栏：喇叭/SD 的 xxx_PINS_OK 与 BOARD_PRINTER_PIN_OK 也都已把它列入
+static_assert(IR_OBSTACLE_GPIO != IR_RECEIVER_GPIO && IR_OBSTACLE_GPIO != BUTTON_MODULE_GPIO &&
+              IR_OBSTACLE_GPIO != RESET_BUTTON_GPIO,
+              "红外避障脚不能与红外接收/抽奖按钮/恢复按钮同脚");
+static_assert(IR_OBSTACLE_GPIO != PRINTER_TX_PIN && IR_OBSTACLE_GPIO != PRINTER_RX_PIN &&
+              IR_OBSTACLE_GPIO != PRINTER_FLOW_PIN,
+              "红外避障脚不能与打印机三脚冲突");
+static_assert(IR_OBSTACLE_GPIO != DMX512_TX_PIN && IR_OBSTACLE_GPIO != DMX512_RX_PIN &&
+              IR_OBSTACLE_GPIO != DMX512_DE_PIN,
+              "红外避障脚不能与 DMX512（含 DE=G4）冲突");
+static_assert(IR_OBSTACLE_GPIO != GPIO_NUM_19 && IR_OBSTACLE_GPIO != GPIO_NUM_20 &&
+              IR_OBSTACLE_GPIO != GPIO_NUM_43 && IR_OBSTACLE_GPIO != GPIO_NUM_44,
+              "红外避障脚禁止占用 USB D± / 板载 USB-UART 桥");
+
 // （SD 卡引脚块已删除：lucky-page 从未实现 SD，logo/奖池走 SPIFFS；
 //   且原 10/11/9/12 与现在的打印机 9/10/11 冲突）
 
@@ -91,6 +112,7 @@ static_assert(RESET_BUTTON_GPIO != GPIO_NUM_43 && RESET_BUTTON_GPIO != GPIO_NUM_
     ((p) != PRINTER_TX_PIN && (p) != PRINTER_RX_PIN && (p) != PRINTER_FLOW_PIN && \
      (p) != DMX512_TX_PIN && (p) != DMX512_RX_PIN && (p) != DMX512_DE_PIN && \
      (p) != BUTTON_MODULE_GPIO && (p) != RESET_BUTTON_GPIO && (p) != IR_RECEIVER_GPIO && \
+     (p) != IR_OBSTACLE_GPIO && \
      (p) != GPIO_NUM_19 && (p) != GPIO_NUM_20 && (p) != GPIO_NUM_43 && (p) != GPIO_NUM_44)
 static_assert(SPEAKER_PINS_OK(SPEAKER_I2S_BCLK_PIN), "喇叭 BCLK 与现有外设/禁用脚冲突");
 static_assert(SPEAKER_PINS_OK(SPEAKER_I2S_LRCK_PIN), "喇叭 LRCK 与现有外设/禁用脚冲突");
@@ -113,6 +135,7 @@ static_assert(SPEAKER_I2S_BCLK_PIN != SPEAKER_I2S_LRCK_PIN &&
     ((p) != PRINTER_TX_PIN && (p) != PRINTER_RX_PIN && (p) != PRINTER_FLOW_PIN && \
      (p) != DMX512_TX_PIN && (p) != DMX512_RX_PIN && (p) != DMX512_DE_PIN && \
      (p) != BUTTON_MODULE_GPIO && (p) != RESET_BUTTON_GPIO && (p) != IR_RECEIVER_GPIO && \
+     (p) != IR_OBSTACLE_GPIO && \
      (p) != SPEAKER_I2S_BCLK_PIN && (p) != SPEAKER_I2S_LRCK_PIN && (p) != SPEAKER_I2S_DOUT_PIN && \
      (p) != GPIO_NUM_19 && (p) != GPIO_NUM_20 && (p) != GPIO_NUM_43 && (p) != GPIO_NUM_44)
 static_assert(SD_PINS_OK(SD_PIN_MISO), "SD MISO 与现有外设/禁用脚冲突");
@@ -129,11 +152,12 @@ static_assert(SD_PIN_MISO != SD_PIN_SCK && SD_PIN_MISO != SD_PIN_MOSI &&
     ((p) != GPIO_NUM_19 && (p) != GPIO_NUM_20 && (p) != GPIO_NUM_43 && \
      (p) != GPIO_NUM_44 && (p) != DMX512_TX_PIN && (p) != DMX512_RX_PIN && \
      (p) != DMX512_DE_PIN && (p) != BUTTON_MODULE_GPIO && (p) != RESET_BUTTON_GPIO && \
-     (p) != IR_RECEIVER_GPIO && (p) != SPEAKER_I2S_BCLK_PIN && \
+     (p) != IR_RECEIVER_GPIO && (p) != IR_OBSTACLE_GPIO && (p) != SPEAKER_I2S_BCLK_PIN && \
      (p) != SPEAKER_I2S_LRCK_PIN && (p) != SPEAKER_I2S_DOUT_PIN && \
      (p) != SD_PIN_MISO && (p) != SD_PIN_SCK && (p) != SD_PIN_MOSI && (p) != SD_PIN_CS)
-// pscan 候选：本板安全空闲脚（原 console_cmd.cc 写死的表已过时 —— 含被 SD 占用的 13/14/21/47 与恢复键 G5）
-constexpr int kBoardScanCandidates[] = {1, 2, 6, 9, 10, 11, 12, 39, 40, 41, 42, 48};
+// pscan 候选：本板安全空闲脚（原 console_cmd.cc 写死的表已过时 —— 含被 SD 占用的 13/14/21/47、恢复键 G5
+// 与红外避障 G2：pscan 会对候选脚做 gpio_reset_pin，把在用的外设脚列进来会被打断）
+constexpr int kBoardScanCandidates[] = {1, 6, 9, 10, 11, 12, 39, 40, 41, 42, 48};
 
 // 与板型无关的外设参数 + 打印机引脚解析器（必须在引脚宏与 BOARD_PRINTER_PIN_OK 定义之后）
 #include "boards/common/board_common.h"

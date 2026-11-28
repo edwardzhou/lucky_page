@@ -12,6 +12,8 @@ file(GLOB SPEAKER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/speaker/*.cc")
 file(GLOB STORAGE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/storage/*.cc")
 # 以太网服务（S3-ETH 板型 W5500 实现 / 其它板型为桩；2026-11-28 移植自 esp32-dmx-relay）
 file(GLOB NETWORK_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/network/*.cc")
+# 红外避障模块驱动（GPIO 中断 + 任务；2026-11-28）。纯逻辑 ir_pass_counter.cc 在根目录，由测试宿主单独收录
+file(GLOB IR_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/ir/*.cc")
 
 set(BOARD_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/boards/common/button.cc"
@@ -28,6 +30,7 @@ idf_component_register(
         "network_reset.cc"
         "button_gate.cc"
         "reset_gesture.cc"
+        "ir_pass_counter.cc"
         "nvs_saver.cc"
         "page_mapping.cc"
         "page_adjust.cc"
@@ -40,6 +43,7 @@ idf_component_register(
         ${SPEAKER_SOURCES}
         ${STORAGE_SOURCES}
         ${NETWORK_SOURCES}
+        ${IR_SOURCES}
         ${BOARD_SOURCES}
     # 点阵字库嵌入固件（图形模式用；放固件里而不是 SPIFFS，
     # 因为烧固件/OTA 会重写 SPIFFS 资源分区，用户素材会丢 —— 见评审 G3）

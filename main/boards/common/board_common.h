@@ -55,6 +55,13 @@ inline PrinterPins ResolvePrinterPins(int cfg_tx, int cfg_rx, int cfg_flow) {
 #define SD_MOUNT_POINT       "/sdcard"
 #define SD_FREQ_KHZ          20000
 
+// ===== 红外避障模块（物体经过计数，2026-11-28；设计 specs/2026-11-28-ir-pass-counter.md）=====
+// 模块固定位置，检测快速经过的物体（自由落体遮光仅几毫秒）→ 每个物体计数 +1。
+#define IR_OBSTACLE_BLOCKED_LEVEL    0          // 遮挡时模块输出电平（用户确认：常见 LM393 避障模块检测到障碍拉低）
+#define IR_MIN_BLOCK_US              1000       // 最短有效遮挡（µs）：短于此的脉冲视为电子毛刺，不计（1 cm 物体 1 m 落下 ≈ 2.3 ms）
+#define IR_GAP_MERGE_US              1000000    // 空隙合并窗口（µs）：畅通不足 1 s 再次遮挡 = 同一物体
+#define IR_MIN_OBJECT_INTERVAL_US    2000000    // 用户约束：不同物体间隔 ≥ 2 s（只用于断言与文档，不参与逻辑）
+
 // ---- 与板型无关的参数护栏（两块板都生效）----
 static_assert(BUTTON_MODULE_ACTIVE_LEVEL == 0 || BUTTON_MODULE_ACTIVE_LEVEL == 1,
               "按钮触发电平只能是 0 或 1");
@@ -63,5 +70,12 @@ static_assert(BUTTON_MODULE_DEBOUNCE_MS >= 1 && BUTTON_MODULE_DEBOUNCE_MS < BUTT
 static_assert(BUTTON_MODULE_COOLDOWN_MS == 1000, "抽奖按钮限流按需求固定为 1 秒");
 static_assert(RESET_BUTTON_LONG_MS == 5000, "恢复按钮长按阈值按需求固定为 5 秒");
 static_assert(SPEAKER_SAMPLE_RATE == 24000, "采样率须与 welcome.wav 素材一致（24kHz，对齐小智）");
+static_assert(IR_OBSTACLE_BLOCKED_LEVEL == 0 || IR_OBSTACLE_BLOCKED_LEVEL == 1,
+              "红外避障「遮挡电平」只能是 0 或 1");
+static_assert(IR_MIN_BLOCK_US >= 0 && IR_MIN_BLOCK_US < IR_GAP_MERGE_US,
+              "红外避障最短有效遮挡必须 ≥ 0 且小于空隙合并窗口");
+// 合并窗口若 ≥ 物体最小间隔，相邻两个物体会被并成一个（少计）—— 这是本功能最关键的量纲
+static_assert(IR_GAP_MERGE_US < IR_MIN_OBJECT_INTERVAL_US,
+              "红外避障空隙合并窗口必须小于物体最小间隔（2 秒）");
 
 #endif  // _BOARDS_COMMON_BOARD_COMMON_H_

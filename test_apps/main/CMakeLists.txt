@@ -52,6 +52,7 @@ set(MAIN_SOURCES
     "${MAIN_DIR}/printer/gbk_table.cc"
     "${MAIN_DIR}/storage/sd_card.cc"
     "${MAIN_DIR}/reset_gesture.cc"
+    "${MAIN_DIR}/ir_pass_counter.cc"    # 红外避障物体经过计数纯逻辑（驱动层 ir/ir_sensor 不上宿主）
     "${MAIN_DIR}/network/ethernet.cc"    # 单测宿主=默认板型 → 编译为桩（无以太网），接口形状可测
     "${MAIN_DIR}/settings.cc"
     "${MAIN_DIR}/page_mapping.cc"

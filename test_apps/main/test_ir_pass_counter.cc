@@ -1,0 +1,396 @@
+// IrPassCounter 单测：红外避障模块「物体经过计数」纯逻辑
+//
+// 用户需求：① 快速经过（自由落体，遮光仅几毫秒）不能漏；② 一个物体经过中因空隙/抖动引起的
+// 信号变化不能重复计数；③ 慢速经过（持续遮挡数秒）也要跟得住；④ 不同物体间隔 ≥ 2 秒。
+// 这些时序边界（窗口 ±1 µs、tick 晚到、边缘抖动）在真机上很难精确复现，
+// 所以把逻辑抽成纯类，用构造的时间序列逐条锁定。期望值均按设计 §4 手推。
+#include <vector>
+
+#include "ir_pass_counter.h"
+#include "lucky_test.h"
+
+namespace {
+constexpr int64_t kUs = 1;
+constexpr int64_t kMs = 1000;
+constexpr int64_t kSec = 1000 * kMs;
+constexpr int64_t kMinBlock = 1000 * kUs;   // 最短有效遮挡 1 ms
+constexpr int64_t kGapMerge = 1000 * kMs;   // 空隙合并窗口 1 s
+
+using Kind = IrPassEvent::Kind;
+
+/// 记录状态机按序发出的事件
+class Recorder {
+public:
+    explicit Recorder(IrPassCounter& c) {
+        c.SetEventCallback([this](const IrPassEvent& e) { events_.push_back(e); });
+    }
+    size_t Count(Kind k) const {
+        size_t n = 0;
+        for (const auto& e : events_) n += (e.kind == k) ? 1 : 0;
+        return n;
+    }
+    const IrPassEvent& At(size_t i) const { return events_[i]; }
+    size_t size() const { return events_.size(); }
+
+private:
+    std::vector<IrPassEvent> events_;
+};
+}  // namespace
+
+// 一次经过：遮挡沿 → tick 确认 → 清除沿 → 到期结束
+TEST(IrPassCounter, FastObject3msCountsOnce) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    Recorder r(c);
+    c.SyncInitial(0, false);
+    EXPECT_EQ(static_cast<int>(IrPassState::kIdle), static_cast<int>(c.Snapshot().state));
+    EXPECT_EQ(-1, c.NextDeadlineUs());
+
+    c.OnEdge(10 * kMs, true);                       // 前沿：待确认
+    EXPECT_EQ(static_cast<int>(IrPassState::kPending), static_cast<int>(c.Snapshot().state));
+    EXPECT_EQ(11 * kMs, c.NextDeadlineUs());
+    c.OnTick(11 * kMs - 1);                         // 早到 1 µs：不动
+    EXPECT_EQ(0, (int)r.size());
+    EXPECT_EQ(static_cast<int>(IrPassState::kPending), static_cast<int>(c.Snapshot().state));
+    c.OnTick(11 * kMs);                             // 仍遮挡且 ≥ 1 ms → 确认，立即计数
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(static_cast<int>(IrPassState::kBlocked), static_cast<int>(c.Snapshot().state));
+    EXPECT_EQ(-1, c.NextDeadlineUs());              // 持续遮挡不设到期
+
+    c.OnEdge(13 * kMs, false);                      // 清除沿：3 ms 后离开
+    EXPECT_EQ(13 * kMs + kGapMerge, c.NextDeadlineUs());
+    c.OnTick(13 * kMs + kGapMerge - 1);
+    EXPECT_EQ(1, (int)r.size());
+    c.OnTick(13 * kMs + kGapMerge);                 // 畅通满 1 s → 结束
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(1, c.Snapshot().passes_ended);
+    EXPECT_EQ(static_cast<int>(IrPassState::kIdle), static_cast<int>(c.Snapshot().state));
+    EXPECT_EQ(3000, c.Snapshot().last_duration_us);
+    EXPECT_EQ(3000, c.Snapshot().last_blocked_us);
+    EXPECT_EQ(0, c.Snapshot().last_gaps);
+
+    EXPECT_EQ(2, (int)r.size());
+    EXPECT_EQ(static_cast<int>(Kind::kPassStart), static_cast<int>(r.At(0).kind));
+    EXPECT_EQ(1, r.At(0).pass_index);
+    EXPECT_EQ(static_cast<int>(Kind::kPassEnd), static_cast<int>(r.At(1).kind));
+    EXPECT_EQ(1, r.At(1).pass_index);
+}
+
+TEST(IrPassCounter, GapsWithinWindowAreMergedIntoOnePass) {
+    // 一个物体带两个空隙：10 ms 遮挡 / 20 ms 空 / 10 ms 遮挡 / 40 ms 空 / 15 ms 遮挡
+    IrPassCounter c({kMinBlock, kGapMerge});
+    Recorder r(c);
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnTick(kMinBlock);                            // Start#1
+    c.OnEdge(10 * kMs, false);
+    c.OnEdge(30 * kMs, true);                       // 20 ms 后再次遮挡 → 空隙 1
+    c.OnTick(31 * kMs);
+    c.OnEdge(40 * kMs, false);
+    c.OnEdge(80 * kMs, true);                       // 40 ms 后再次遮挡 → 空隙 2
+    c.OnTick(81 * kMs);
+    c.OnEdge(95 * kMs, false);
+    c.OnTick(95 * kMs + kGapMerge);                 // 结束
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(2, c.Snapshot().last_gaps);
+    EXPECT_EQ(40000, c.Snapshot().last_max_gap_us);
+    EXPECT_EQ(95000, c.Snapshot().last_duration_us);   // 首次遮挡 → 末次遮挡结束
+    EXPECT_EQ(35000, c.Snapshot().last_blocked_us);    // 10 + 10 + 15 ms
+    EXPECT_EQ(4, (int)r.size());
+    EXPECT_EQ(2, (int)r.Count(Kind::kReblock));
+    EXPECT_EQ(20000, r.At(1).gap_us);
+    EXPECT_EQ(1, r.At(1).gaps);
+    EXPECT_EQ(40000, r.At(2).gap_us);
+    EXPECT_EQ(2, r.At(2).gaps);
+    EXPECT_EQ(2, r.At(3).gaps);                     // 结束事件携带空隙总数
+}
+
+TEST(IrPassCounter, SubMinBlockPulseIsGlitchNotCount) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    Recorder r(c);
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnEdge(300, false);                           // 0.3 ms < 1 ms → 毛刺
+    EXPECT_EQ(0, c.Snapshot().count);
+    EXPECT_EQ(1, c.Snapshot().glitches);
+    EXPECT_EQ(static_cast<int>(IrPassState::kIdle), static_cast<int>(c.Snapshot().state));
+    EXPECT_EQ(-1, c.NextDeadlineUs());
+    // 毛刺之后的真物体照常计数（这条走"清除沿实测时长 ≥ min_block"的确认路径，不靠 tick）
+    c.OnEdge(1 * kMs, true);
+    c.OnEdge(4 * kMs, false);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(static_cast<int>(IrPassState::kClearing), static_cast<int>(c.Snapshot().state));
+    c.OnTick(4 * kMs + kGapMerge);                   // 结束后才写入"上次经过"明细
+    EXPECT_EQ(3000, c.Snapshot().last_blocked_us);
+    EXPECT_EQ(1, (int)r.Count(Kind::kGlitch));
+    EXPECT_EQ(1, (int)r.Count(Kind::kPassStart));
+    EXPECT_EQ(1, (int)r.Count(Kind::kPassEnd));
+}
+
+TEST(IrPassCounter, ChatterAtClearEdgeIsNeitherGapNorExtension) {
+    // 比较器在光束边缘抖动：清除沿后 0.2 ms 又"遮挡" 0.2 ms —— 不是空隙，也不能把结束时刻往后推
+    IrPassCounter c({kMinBlock, kGapMerge});
+    Recorder r(c);
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnTick(kMinBlock);
+    c.OnEdge(5 * kMs, false);
+    EXPECT_EQ(5 * kMs + kGapMerge, c.NextDeadlineUs());
+    c.OnEdge(5200, true);                           // 抖动：进入待确认
+    EXPECT_EQ(6200, c.NextDeadlineUs());
+    c.OnEdge(5400, false);                          // 200 µs < 1 ms → 毛刺
+    EXPECT_EQ(5 * kMs + kGapMerge, c.NextDeadlineUs());   // ⚠ 结束时刻**不变**
+    EXPECT_EQ(static_cast<int>(IrPassState::kClearing), static_cast<int>(c.Snapshot().state));
+    c.OnTick(5 * kMs + kGapMerge);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(0, c.Snapshot().last_gaps);
+    EXPECT_EQ(5000, c.Snapshot().last_duration_us);
+    EXPECT_EQ(1, c.Snapshot().glitches);
+    EXPECT_EQ(0, (int)r.Count(Kind::kReblock));
+}
+
+TEST(IrPassCounter, SlowObjectWithHoleCountsOnce) {
+    // 慢速：600 ms 遮挡 / 300 ms 空 / 400 ms 遮挡（经过 1.3 s）→ 仍是 1 个物体
+    IrPassCounter c({kMinBlock, kGapMerge});
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnTick(kMinBlock);
+    c.OnEdge(600 * kMs, false);
+    c.OnEdge(900 * kMs, true);
+    c.OnTick(901 * kMs);
+    c.OnEdge(1300 * kMs, false);
+    c.OnTick(1300 * kMs + kGapMerge);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(1300000, c.Snapshot().last_duration_us);
+    EXPECT_EQ(1000000, c.Snapshot().last_blocked_us);
+    EXPECT_EQ(1, c.Snapshot().last_gaps);
+    EXPECT_EQ(300000, c.Snapshot().last_max_gap_us);
+}
+
+TEST(IrPassCounter, TwoObjectsTwoAndHalfSecondsApartCountTwice) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    Recorder r(c);
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnTick(kMinBlock);
+    c.OnEdge(5 * kMs, false);
+    c.OnTick(5 * kMs + kGapMerge);                  // 物体 1 结束（+1.005 s）
+    c.OnEdge(2500 * kMs, true);                     // 2.5 s 后第二个物体
+    c.OnTick(2501 * kMs);
+    c.OnEdge(2800 * kMs, false);
+    c.OnTick(2800 * kMs + kGapMerge);
+    EXPECT_EQ(2, c.Snapshot().count);
+    EXPECT_EQ(2, c.Snapshot().passes_ended);
+    EXPECT_EQ(2500000, c.Snapshot().last_start_us);
+    EXPECT_EQ(2800000, c.Snapshot().last_end_us);
+    EXPECT_EQ(300000, c.Snapshot().last_duration_us);
+    EXPECT_EQ(5000, c.Snapshot().shortest_pass_us);
+    EXPECT_EQ(300000, c.Snapshot().longest_pass_us);
+    EXPECT_EQ(2, (int)r.Count(Kind::kPassStart));
+    EXPECT_EQ(2, (int)r.Count(Kind::kPassEnd));
+    EXPECT_EQ(1, r.At(0).pass_index);
+    EXPECT_EQ(2, r.At(2).pass_index);
+}
+
+TEST(IrPassCounter, GapBoundaryIsDecidedByEdgeNotByTickTiming) {
+    // ① 窗口差 1 µs 未到 → 同一物体（空隙）
+    {
+        IrPassCounter c({kMinBlock, kGapMerge});
+        Recorder r(c);
+        c.SyncInitial(0, false);
+        c.OnEdge(0, true);
+        c.OnTick(kMinBlock);
+        c.OnEdge(10 * kMs, false);
+        c.OnEdge(10 * kMs + kGapMerge - 1, true);  // tick 一直没来，沿先到
+        EXPECT_EQ(1, c.Snapshot().count);
+        c.OnTick(10 * kMs + kGapMerge + kMinBlock);
+        EXPECT_EQ(1, c.Snapshot().count);          // 仍是同一个物体
+        EXPECT_EQ(1, (int)r.Count(Kind::kReblock));   // 被判为空隙
+        EXPECT_EQ(999999, r.At(1).gap_us);
+        EXPECT_EQ(0, (int)r.Count(Kind::kPassEnd));
+    }
+    // ② 恰好到窗口 → 先结束再开始（与 tick 是否先到无关）
+    {
+        IrPassCounter c({kMinBlock, kGapMerge});
+        Recorder r(c);
+        c.SyncInitial(0, false);
+        c.OnEdge(0, true);
+        c.OnTick(kMinBlock);
+        c.OnEdge(10 * kMs, false);
+        c.OnEdge(10 * kMs + kGapMerge, true);      // tick 一直没来
+        EXPECT_EQ(1, (int)r.Count(Kind::kPassEnd));
+        EXPECT_EQ(0, (int)r.Count(Kind::kReblock));
+        EXPECT_EQ(static_cast<int>(IrPassState::kPending), static_cast<int>(c.Snapshot().state));
+        EXPECT_EQ(1, (int)r.Count(Kind::kPassStart));   // 第二个物体尚未确认
+        c.OnTick(10 * kMs + kGapMerge + kMinBlock);
+        EXPECT_EQ(2, c.Snapshot().count);
+        EXPECT_EQ(2, (int)r.Count(Kind::kPassStart));
+    }
+}
+
+TEST(IrPassCounter, LongOcclusionIsOnePassAndNeverTimesOut) {
+    // 物体在光束里停 3 秒：只能算 1 个，且不能"超时"把它切断
+    IrPassCounter c({kMinBlock, kGapMerge});
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnTick(kMinBlock);
+    EXPECT_EQ(-1, c.NextDeadlineUs());              // 持续遮挡没有到期时刻
+    c.OnTick(3 * kSec);                             // 任何 tick 都是空操作
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(static_cast<int>(IrPassState::kBlocked), static_cast<int>(c.Snapshot().state));
+    c.OnEdge(3 * kSec, false);
+    c.OnTick(3 * kSec + kGapMerge);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(3000000, c.Snapshot().last_duration_us);
+    EXPECT_EQ(3000000, c.Snapshot().last_blocked_us);
+}
+
+TEST(IrPassCounter, BlockedAtBootIsNotCounted) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    Recorder r(c);
+    c.SyncInitial(5 * kMs, true);                   // 开机时光束已被挡住
+    EXPECT_EQ(static_cast<int>(IrPassState::kBlocked), static_cast<int>(c.Snapshot().state));
+    c.OnEdge(100 * kMs, false);
+    c.OnTick(100 * kMs + kGapMerge);                // 恢复畅通 → "结束"但不计数
+    EXPECT_EQ(0, c.Snapshot().count);
+    EXPECT_EQ(0, c.Snapshot().passes_ended);
+    EXPECT_EQ(0, r.At(0).pass_index);
+    // 之后的物体正常（⚠ 必须晚于上一次"结束"的 tick 1.1 s，否则时间倒流会被钳位）
+    c.OnEdge(1200 * kMs, true);
+    c.OnTick(1201 * kMs);
+    c.OnEdge(1205 * kMs, false);
+    c.OnTick(1205 * kMs + kGapMerge);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(1, c.Snapshot().passes_ended);
+    EXPECT_EQ(5000, c.Snapshot().last_duration_us);
+    EXPECT_EQ(1200000, c.Snapshot().last_start_us);
+    // 开机遮挡期间的再次遮挡也只是"空隙"，不计数
+    IrPassCounter d({kMinBlock, kGapMerge});
+    d.SyncInitial(0, true);
+    d.OnEdge(1 * kSec, false);
+    d.OnEdge(1100 * kMs, true);
+    d.OnTick(1100 * kMs + kMinBlock);
+    EXPECT_EQ(0, d.Snapshot().count);
+}
+
+TEST(IrPassCounter, DuplicateSameLevelEventsAreNoops) {
+    // 漏掉中间某个沿、或驱动重同步"再读一次当前电平"：同电平重复事件在任何状态都不得改变结果
+    IrPassCounter c({kMinBlock, kGapMerge});
+    Recorder r(c);
+    c.SyncInitial(0, false);
+    c.OnEdge(0, false);                             // 空闲 + 畅通：无事
+    c.OnEdge(0, true);
+    c.OnEdge(100, true);                            // 重复遮挡
+    EXPECT_EQ(static_cast<int>(IrPassState::kPending), static_cast<int>(c.Snapshot().state));
+    c.OnTick(kMinBlock);
+    c.OnEdge(1500, true);                           // Blocked + 重复遮挡
+    EXPECT_EQ(static_cast<int>(IrPassState::kBlocked), static_cast<int>(c.Snapshot().state));
+    c.OnEdge(5 * kMs, false);
+    c.OnEdge(6 * kMs, false);                       // Clearing + 重复畅通：结束时刻不变
+    EXPECT_EQ(5 * kMs + kGapMerge, c.NextDeadlineUs());
+    c.OnEdge(6 * kMs, true);
+    c.OnEdge(6500, true);                           // Pending + 重复遮挡
+    c.OnEdge(6800, false);                          // 300 µs → 毛刺
+    EXPECT_EQ(static_cast<int>(IrPassState::kClearing), static_cast<int>(c.Snapshot().state));
+    EXPECT_EQ(5 * kMs + kGapMerge, c.NextDeadlineUs());
+    c.OnTick(5 * kMs + kGapMerge);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(5000, c.Snapshot().last_duration_us);
+    EXPECT_EQ(0, c.Snapshot().last_gaps);
+    EXPECT_EQ(3, (int)r.size());                    // Start / Glitch / End
+}
+
+TEST(IrPassCounter, InvalidParamsFallBackToSafeValues) {
+    IrPassCounter c({0, 0});
+    EXPECT_EQ(0, c.min_block_us());
+    EXPECT_EQ(1, c.gap_merge_us());
+    IrPassCounter d({-5, -7});
+    EXPECT_EQ(0, d.min_block_us());
+    EXPECT_EQ(1, d.gap_merge_us());
+    // 不应"每次都被吞"：0 µs 的遮挡立即确认；1 µs 后再遮挡就是新物体
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnEdge(1, false);                             // ≥ 0 → 确认 Start#1
+    EXPECT_EQ(1, c.Snapshot().count);
+    c.OnEdge(3, true);                              // 畅通 2 µs ≥ 1 µs → End#1，再 Pending
+    EXPECT_EQ(1, c.Snapshot().count);
+    c.OnTick(4);
+    EXPECT_EQ(2, c.Snapshot().count);
+}
+
+TEST(IrPassCounter, NextDeadlineFollowsState) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    c.SyncInitial(0, false);
+    EXPECT_EQ(-1, c.NextDeadlineUs());              // Idle
+    c.OnEdge(0, true);
+    EXPECT_EQ(kMinBlock, c.NextDeadlineUs());       // Pending
+    c.OnTick(kMinBlock);
+    EXPECT_EQ(-1, c.NextDeadlineUs());              // Blocked
+    c.OnEdge(2000, false);
+    EXPECT_EQ(2000 + kGapMerge, c.NextDeadlineUs());   // Clearing
+    c.OnTick(2000 + kGapMerge);
+    EXPECT_EQ(-1, c.NextDeadlineUs());              // 回到 Idle
+}
+
+TEST(IrPassCounter, EarlyTickInPendingIsNoop) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    Recorder r(c);
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnTick(kMinBlock - 1);                        // 早到 1 µs
+    EXPECT_EQ(0, (int)r.size());
+    EXPECT_EQ(0, c.Snapshot().count);
+    EXPECT_EQ(static_cast<int>(IrPassState::kPending), static_cast<int>(c.Snapshot().state));
+    c.OnTick(kMinBlock);                            // 恰好到点
+    EXPECT_EQ(1, (int)r.size());
+    EXPECT_EQ(1, c.Snapshot().count);
+}
+
+TEST(IrPassCounter, TimeGoingBackwardIsClampedToLastTime) {
+    // 多来源时间戳（ISR / 控制台注入 / tick）交错时可能出现"倒流"：按上次时刻处理，不能产生负时长
+    IrPassCounter c({kMinBlock, kGapMerge});
+    Recorder r(c);
+    c.SyncInitial(0, false);
+    c.OnEdge(10 * kMs, true);
+    c.OnEdge(9 * kMs, false);                       // 倒流 → 视作 10 ms：时长 0 → 毛刺
+    EXPECT_EQ(1, c.Snapshot().glitches);
+    EXPECT_EQ(static_cast<int>(IrPassState::kIdle), static_cast<int>(c.Snapshot().state));
+    c.OnEdge(9500, true);                           // 倒流 → 视作 10 ms 开始
+    c.OnTick(11 * kMs);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(static_cast<int>(Kind::kPassStart), static_cast<int>(r.At(1).kind));
+    c.OnEdge(12 * kMs, false);
+    c.OnTick(12 * kMs + kGapMerge);
+    EXPECT_EQ(10000, c.Snapshot().last_start_us);   // 开始时刻 = 10 ms（倒流被钳到上次时刻）
+    EXPECT_EQ(2000, c.Snapshot().last_duration_us); // 不得出现负时长
+}
+
+TEST(IrPassCounter, ResetClearsCountAndStatsButKeepsState) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnTick(kMinBlock);
+    c.OnEdge(5 * kMs, false);                       // Clearing 中
+    c.Reset();
+    EXPECT_EQ(0, c.Snapshot().count);
+    EXPECT_EQ(0, c.Snapshot().passes_ended);
+    EXPECT_EQ(0, c.Snapshot().longest_pass_us);
+    EXPECT_EQ(static_cast<int>(IrPassState::kClearing), static_cast<int>(c.Snapshot().state));
+    EXPECT_EQ(5 * kMs + kGapMerge, c.NextDeadlineUs());   // 进行中的经过照常收尾
+    c.OnTick(5 * kMs + kGapMerge);
+    EXPECT_EQ(0, c.Snapshot().count);
+    EXPECT_EQ(1, c.Snapshot().passes_ended);
+    c.OnEdge(2 * kSec, true);
+    c.OnTick(2 * kSec + kMinBlock);
+    EXPECT_EQ(1, c.Snapshot().count);               // 清零后重新从 1 计
+}
+
+TEST(IrPassCounter, WorksWithoutCallback) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    c.SyncInitial(0, false);
+    c.OnEdge(0, true);
+    c.OnTick(kMinBlock);
+    c.OnEdge(20 * kMs, false);
+    c.OnTick(20 * kMs + kGapMerge);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(static_cast<int>(IrPassState::kIdle), static_cast<int>(c.Snapshot().state));
+}

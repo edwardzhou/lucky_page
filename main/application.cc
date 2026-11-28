@@ -288,6 +288,17 @@ void Application::InitButton() {
     }
 }
 
+void Application::InitIrSensor() {
+    // 红外避障计数属"测试/计量"功能：任一步失败都只降级，绝不影响抽奖/打印（规则 7）
+    ir_sensor_ = std::make_unique<IrSensor>();
+    if (!ir_sensor_->Start()) {
+        ESP_LOGW(TAG, "红外避障模块未就绪（不影响抽奖/打印；原因见上方 IrPass 日志，串口 ir 可查）");
+        return;
+    }
+    ESP_LOGI(TAG, "[6/7] 红外避障计数就绪 (GPIO%d，每个经过的物体 +1；串口 ir 查看 / irsim 自检)",
+             (int)IR_OBSTACLE_GPIO);
+}
+
 bool Application::PrintTemplateForTest(const ReceiptTemplateV3& tmpl) {
     bool ok = printer_service_ && printer_service_->Enqueue(tmpl, MakeSampleParams());
     ESP_LOGI(TAG, "样张已入队（%u 块, %s）", (unsigned)tmpl.blocks.size(), ok ? "ok" : "busy");
@@ -359,6 +370,7 @@ void Application::Start() {
     });
 
     InitButton();
+    InitIrSensor();   // 红外避障物体经过计数（在 GPIO ISR 服务/任务体系就绪之后）
 
     // 主循环任务
     if (xTaskCreate(MainTaskEntry, "app_main_loop", kMainTaskStack, this, kMainTaskPrio,

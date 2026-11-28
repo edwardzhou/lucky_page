@@ -55,6 +55,11 @@
 // ===== 红外接收（保留未用；G3 是 strapping）=====
 #define IR_RECEIVER_GPIO     GPIO_NUM_15
 
+// ===== 红外避障模块（物体经过计数，2026-11-28）=====
+// lucky 板用的是 G2，但本板 G2 是打印机 RX → 取排针空闲脚 G48（**未真机验证**，接线前请核对）。
+// 极性/最短遮挡/合并窗口见 board_common.h。
+#define IR_OBSTACLE_GPIO     GPIO_NUM_48
+
 // ===== 恢复默认配置按钮（G5 被板载 TF 占）=====
 #define RESET_BUTTON_GPIO      GPIO_NUM_40
 
@@ -87,6 +92,7 @@ static_assert(S3ETH_FUNC_PIN_OK(DMX512_TX_PIN) && S3ETH_FUNC_PIN_OK(DMX512_RX_PI
 static_assert(S3ETH_FUNC_PIN_OK(BUTTON_MODULE_GPIO), "抽奖按钮不能占用板载资源/系统脚（G8 是摄像头电源门控）");
 static_assert(S3ETH_FUNC_PIN_OK(RESET_BUTTON_GPIO), "恢复按钮不能占用板载资源/系统脚");
 static_assert(S3ETH_FUNC_PIN_OK(IR_RECEIVER_GPIO), "红外接收脚不能占用板载资源/系统脚");
+static_assert(S3ETH_FUNC_PIN_OK(IR_OBSTACLE_GPIO), "红外避障脚不能占用板载资源/系统脚");
 static_assert(S3ETH_FUNC_PIN_OK(SPEAKER_I2S_BCLK_PIN) && S3ETH_FUNC_PIN_OK(SPEAKER_I2S_LRCK_PIN) &&
                   S3ETH_FUNC_PIN_OK(SPEAKER_I2S_DOUT_PIN),
               "喇叭三个 I2S 脚不能占用板载资源/系统脚");
@@ -105,7 +111,7 @@ static_assert(ETH_SPI_HOST != SD_SPI_HOST, "板载 TF 与 W5500 引脚不同，S
 // 所有功能脚 + SD 脚两两不同（排针脚少，最容易接错/写重）
 #define S3ETH_FUNC_PINS \
     DMX512_TX_PIN, DMX512_RX_PIN, DMX512_DE_PIN, PRINTER_TX_PIN, PRINTER_RX_PIN, \
-    PRINTER_FLOW_PIN, BUTTON_MODULE_GPIO, RESET_BUTTON_GPIO, IR_RECEIVER_GPIO, \
+    PRINTER_FLOW_PIN, BUTTON_MODULE_GPIO, RESET_BUTTON_GPIO, IR_RECEIVER_GPIO, IR_OBSTACLE_GPIO, \
     SPEAKER_I2S_BCLK_PIN, SPEAKER_I2S_LRCK_PIN, SPEAKER_I2S_DOUT_PIN
 constexpr int kS3EthPins[] = {S3ETH_FUNC_PINS};
 constexpr bool S3EthPinsDistinct() {
@@ -123,9 +129,10 @@ static_assert(S3EthPinsDistinct(), "S3-ETH 功能脚有重复（排针只有 13 
 #define BOARD_PRINTER_PIN_OK(p) \
     (!S3ETH_RESERVED_PIN(p) && (p) != DMX512_TX_PIN && (p) != DMX512_RX_PIN && \
      (p) != DMX512_DE_PIN && (p) != BUTTON_MODULE_GPIO && (p) != RESET_BUTTON_GPIO && \
+     (p) != IR_OBSTACLE_GPIO && \
      (p) != SPEAKER_I2S_BCLK_PIN && (p) != SPEAKER_I2S_LRCK_PIN && (p) != SPEAKER_I2S_DOUT_PIN)
-// pscan 候选：本板真正空闲的脚（G15 红外未用 / G21 板载 WS2812 / G48 空闲）
-constexpr int kBoardScanCandidates[] = {15, 21, 48};
+// pscan 候选：本板真正空闲的脚（G15 红外接收未用 / G21 板载 WS2812；G48 已给红外避障，移出）
+constexpr int kBoardScanCandidates[] = {15, 21};
 
 // 与板型无关的外设参数 + 打印机引脚解析器（必须在引脚宏与 BOARD_PRINTER_PIN_OK 定义之后）
 #include "boards/common/board_common.h"

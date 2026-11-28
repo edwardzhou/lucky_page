@@ -94,7 +94,8 @@ TTL 热敏打印机出票；Web 页面配置奖池/小票版式/Logo/标定/WiFi
 |---|---|
 | DMX512 | UART1：**TX=G17 / RX=G18 / DE=G4** |
 | 抽奖按钮 | **GPIO8**（**active_low/按下=0**：内部上拉 + 按下接地）；**软件去抖 30 ms** + **触发限流 1000 ms**（`ButtonGate` 纯逻辑，8 项单测）；短按抽奖 / 长按打自检页（各自一个闸门）；串口 `btbtn` 自检 |
-| IR 接收 | GPIO3（预留） |
+| IR 接收 | GPIO3（预留，遥控接收从未实现；与下面的避障模块不是一回事） |
+| **红外避障模块（物体经过计数，2026-11-28）** | **GPIO2**（用户指定；S3-ETH 板取 **G48**，未真机验证），**遮挡 = 低电平**，内部上拉；**GPIO 双沿中断**打微秒时间戳（1 cm 物体 1 m 落下遮光仅 ≈2.3 ms，轮询会漏）；判定在纯逻辑 `IrPassCounter`：**最短有效遮挡 1 ms**（短于此=毛刺不计）+ **空隙合并窗口 1 s**（畅通 <1 s 又遮挡 = 同一物体；窗口 < 2 s 由断言锁死）；前沿计数、持续遮挡不限时、结束判定不依赖 tick 准时；开机时光束已被挡 → 不计（序号 0）。16 项单测；串口 `ir` / `irsim <波形>`（8 种自检，自检期间暂停真实中断）。**输入脚悬浮/模块未供电/比较器振荡**会表现为边沿率数万/s → 有风暴保护（关该脚中断 20~200 ms 退避）+ ⚠ 诊断；此状态下计数不可信，先查接线（评审 46） |
 | **恢复默认配置按钮** | **GPIO5**（上拉输入、**按下为低**、**长按 5 秒**）→ 复位**网络**配置：热点名/密码(=12345678)/已保存网络/IP=DHCP；**开机 30 s 内忽略**；奖池/模板/标定**不动** |
 | **禁用引脚** | **G43/G44**（板上 TX0/RX0，接 USB-UART 桥）、**G19/G20**（USB D±） |
 | 默认机械参数 | 30 页、`step_speed=60`、`min_page_gap_dmx=8`、行程跨度 0..255 |
@@ -182,6 +183,10 @@ main/
   application.{h,cc}        启动编排、主线程调度（Schedule）、PrintTemplateForTest
   console_cmd.cc            串口命令（真机排障主力）
   settings.{h,cc}           数据驱动字段表（新增字段：加成员 + 字段表加一行）
+  button_gate.{h,cc} / reset_gesture.{h,cc} / ir_pass_counter.{h,cc}   根目录纯逻辑（可上单测宿主）：
+                            按钮去抖限流 / 恢复手势可信性 / **红外经过计数状态机**（Idle→Pending→Blocked→Clearing）
+  ir/ir_sensor.{h,cc}       红外避障驱动：GPIO 双沿中断 → 队列 → 任务喂 IrPassCounter；风暴保护、边沿率诊断、
+                            irsim 注入（BeginInjection 暂停真实中断）。**tick 只在队列清空后**（铁律 38）
   boards/board_config.h     板型选择（Kconfig BOARD_TYPE → boards/<板>/config.h）；驱动层只 include 它
   boards/common/board_common.h  与板型无关的外设参数（去抖/波特率/采样率…）+ 参数护栏
   boards/esp32s3_lucky/config.h 默认板（N16R8）引脚 + 冲突 static_assert
@@ -230,7 +235,7 @@ main/
   assets/spiffs_contents/net-setup-prompt.js  未配网提示（8 页引入，自动判定 needs_net_setup；node 单测）
   assets/spiffs_contents/wifi-connect.js      连接状态/失败标题/建议文案（纯逻辑，node 单测；wifi.html 用）
   assets/font24.bin         点阵字库（EMBED 进固件，7542 字形/≈630KB）
-test_apps/                  单测宿主（独立分区表！见 §四-6）
+test_apps/                  单测宿主（独立分区表！见 §四-6）；run_tests.py（macOS）/ run_tests_win.py（Windows）
 tools/gen_border.py         花纹边框素材生成
 tools/gen_font.py           点阵字库生成（`--gb2312` 全覆盖）
 scripts/api_verify.py       HTTP 接口验收（可复跑）
@@ -448,7 +453,18 @@ scripts/captive_portal_test.py  Captive Portal 探测路径 302 + DNS A/AAAA 应
     （reason 2/204，改前固件即如此），**没等到 `/api/status` 200 就开压测全是假失败**；
     ④ `powershell -File` 传数组参数会被粘成一个字符串 → `idf.py set-target,esp32s3` 失败且 CMake 已按 esp32 经典版配置
     （要删 `test_apps/build`、`test_apps/sdkconfig` 并 `git checkout test_apps/dependencies.lock`）；
-    ⑤ 两个完整构建并行时 GCC 会偶发 `internal compiler error (RTL pass: ira)`，单独重跑即可，不是代码问题。
+    ⑤ 两个完整构建并行时 GCC 会偶发 `internal compiler error (RTL pass: ira)`，单独重跑即可，不是代码问题；
+     ⑥ `… | Tee-Object | Select-Object` 管道跑 `scripts\build` 时作业退出码可能是 1 而日志明明是 `Project build complete`
+     （stderr 被当成错误流的假象）—— 以日志、产物时间戳与两板型 `sdkconfig.h` 为准。
+38. **「中断 → 队列 → 任务」的状态机，到期 tick 只能在队列清空之后**（2026-11-28 红外计数，评审 46）。
+    真机自检抓到：清除沿还在队列里没处理，tick 却按"仍遮挡"把 0.2 ms 的抖动确认成 1.1 ms 的空隙。
+    修法：任务循环**先清空队列再算到期**；超时也不直接 tick，回循环顶部。通用原则：**"此刻仍为 X"的断言只有在
+    所有已知事件都消费完之后才成立**。
+39. **自检/注入必须与真实中断隔离，基线快照要在隔离之后取；给坏输入加"保护"要防它自己造事件**（同上）。
+    ① 输入脚有噪声时注入波形与真实沿混在同一队列，结果被污染；② 暂停中断的**置位与关中断之间有竞争窗口**
+    （退避回调在关中断之后又把中断打开）—— 置位后先等一拍再关，回调里开中断前再查一次；
+    ③ 风暴保护关中断前最后一个噪声沿留在"待确认"，关中断期间没有清除沿，1 ms 后 tick 确认 →
+    **每次风暴反而多一个假计数**（时长恰等于关中断时长）→ 关中断前补一个"畅通"收尾沿。
 
 
 ---
@@ -458,7 +474,7 @@ scripts/captive_portal_test.py  Captive Portal 探测路径 302 + DNS A/AAAA 应
 | 层级 | 命令 | 通过标准 |
 |---|---|---|
 | 编译 | `bash scripts/build.sh s3`（Linux/macOS）· `scripts\build s3 build`（Windows，见 §六）；S3-ETH 变体 `scripts\build s3-eth build` | `Project build complete` |
-| 片上单测 | `cd test_apps && idf.py -B build -p $PORT flash` + 读串口 | **全 PASS / 0 FAIL**，且**单次启动无重启**；当前基线 **354**（= 评审 45 的 345 + 9），数字不符必须停下核对 |
+| 片上单测 | `cd test_apps && idf.py -B build -p $PORT flash` + 读串口；Windows：`test_apps\run_tests_win.py COM10`（用 IDF venv 的 python） | **全 PASS / 0 FAIL**，且**单次启动无重启**；当前基线 **370**（= 评审 45 的 354 + 评审 46 的 16），数字不符必须停下核对 |
 | HTTP 验收 | `python3 scripts/api_verify.py <设备IP>` | 全通过（含负例：坏 JSON→400、路径穿越→302）；**默认不出纸** |
 | 前端冒烟 | `python3 scripts/web_smoke.py <设备IP>` | 6 页面无 JS 异常 + 画布交互全通过 |
 | 前端纯逻辑 | `node scripts/wifi_connect_test.mjs && node scripts/net_setup_prompt_test.mjs` | 两份全 PASS（不需设备/浏览器；含页面接线断言） |
@@ -498,8 +514,10 @@ scripts\build s3 reconfigure             # 新增测试文件后必须跑（铁�
 #   build.cmd 以 -ExecutionPolicy Bypass 启动 build.ps1（仅本次进程，不改系统策略）；
 #   build.ps1 必须是带 BOM 的 UTF-8（PowerShell 5.1 否则按 GBK 解析中文注释报错）
 #   串口/烧录在 Windows 上**已真机验证**（2026-11-28，COM10）：scripts\build s3-eth appflash -p COM10 / flash -p COM10
-#   Windows 没有现成的"读串口/跑片上单测"脚本（run_tests.py、serial_cmd.py 是 macOS 的）——
-#   纪律见铁律 37；web_smoke.py 在 Windows 用 playwright + 系统 Edge（临时 venv，给 launch 注入 channel="msedge"）
+#   Windows 片上单测：F:\Espressif\tools\python\v6.1\venv\Scripts\python.exe test_apps\run_tests_win.py COM10
+#     （自导出 v6.1 环境、自动 reconfigure、烧录后等串口重新枚举；必须用 IDF venv 的 python —— 要 pyserial；
+#      开机头几行会丢，"无重启"看 PASS 行总数=用例数 且 无重复用例名）
+#   `serial_cmd.py` 仍是 macOS 的；纪律见铁律 37；web_smoke.py 在 Windows 用 playwright + 系统 Edge（临时 venv，给 launch 注入 channel="msedge"）
 
 # 验收
 python3 scripts/api_verify.py 192.168.5.72 [--draw]
@@ -530,6 +548,9 @@ netcfg                           # 网络负载配置实际生效值 + 内部 RA
 wstat                            # WiFi 驱动收发/缓冲统计（十六进制计数；设备"失聪"时看类型 7 动态 RX 的 fail_fc）
 btbtn        # 抽奖按钮自检（触发电平/去抖/限流/当前电平/统计）
 rstbtn       # 恢复按钮自检（长按阈值/当前电平/幽灵长按拒绝次数/可信性要求）
+ir           # 红外避障物体计数：引脚/极性/当前电平/状态/计数/上次经过/近 1 秒边沿率/风暴；⚠=输入异常先查接线
+ir reset | ir debug on|off     # 计数清零 / 空隙毛刺明细
+irsim fast|glitch|gaps|chatter|slow|double|hold   # 注入模拟波形自检判定逻辑（期望 vs 实际；自检期间暂停真实中断）
 httptest [GET|POST|PUT|DELETE] <path>   # 板内自测；断开后唯一通道
 ```
 
@@ -541,3 +562,7 @@ httptest [GET|POST|PUT|DELETE] <path>   # 板内自测；断开后唯一通道
 - 边距/密度调整：改 `tools/gen_border.py` 参数重画；行位置在画布上拖
 - 纸尽探测使每张票 +约 0.4s（可接受；如需更快可只在连续多张后抽检）
 - `pdump` 只留尾部 1024B —— 需要看帧头大图时应借助"整帧字节数"日志或另加分段抓取
+- **红外避障 GPIO2 输入信号异常待用户查线**（评审 46）：真机一开机就有 24~38 kHz 边沿（4~5 µs 窄低脉冲 +
+  每隔几十~几百 ms 一段 1~2 ms 低电平），`ir` 显示 ⚠ —— 该状态下真实物体会被当"空隙"吞掉、计数不可信。
+  软件已做风暴保护与诊断；需用户确认：GPIO2 现在接的是什么、模块是否供电、OUT 推挽还是开漏（开漏加 10kΩ 上拉）。
+  修好的判据：`ir` 的「近 1 秒边沿率」回到 0、日志出现「输入信号恢复正常」，再做真实自由落体验证。

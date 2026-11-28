@@ -14,6 +14,7 @@
 #include "button_gate.h"
 #include "reset_gesture.h"
 #include "dmx512/dmx512_service.h"
+#include "ir/ir_sensor.h"
 #include "lottery/lottery_controller.h"
 #include "lottery/prize_pool.h"
 #include "lottery/time_source.h"
@@ -49,6 +50,10 @@ public:
     };
     ResetPinTrace ResetPinTraceSnapshot() const;
 
+    /// 红外避障模块（物体经过计数）。可能为空（Start 之前/失败降级）—— 调用方必须判空
+    IrSensor* ir_sensor() { return ir_sensor_.get(); }
+    const IrSensor* ir_sensor() const { return ir_sensor_.get(); }
+
     void Start();
 
     /// 跨线程调度到主线程（线程安全）
@@ -81,6 +86,7 @@ private:
     void InitMotion();           // MotionEngine + Dmx512Service + 回调接线
     void InitPrinter();
     void InitButton();
+    void InitIrSensor();         // 红外避障物体经过计数（失败只降级）
     void MainLoop();
 
     std::unique_ptr<MotionEngine> engine_;
@@ -90,6 +96,8 @@ private:
     std::unique_ptr<LotteryController> controller_;
     std::unique_ptr<Button> module_button_;
     std::unique_ptr<Button> reset_button_;   // GPIO5 长按 5 秒 → 复位网络配置
+    // 红外避障模块（GPIO2，遮挡=低）：每个经过的物体计数 +1；判定逻辑在纯逻辑 IrPassCounter
+    std::unique_ptr<IrSensor> ir_sensor_;
     // 按钮触发闸门：软件去抖 + 限流（抽奖与打自检页各一个，互不饿死）
     ButtonGate draw_gate_{BUTTON_MODULE_DEBOUNCE_MS, BUTTON_MODULE_COOLDOWN_MS};
     ButtonGate testpage_gate_{BUTTON_MODULE_DEBOUNCE_MS, BUTTON_MODULE_COOLDOWN_MS};

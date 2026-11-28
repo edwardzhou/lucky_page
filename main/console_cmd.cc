@@ -12,6 +12,7 @@
 #include "esp_http_client.h"
 #include "driver/uart.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"   // esp_rom_delay_us（irsim 的微秒级波形忙等）
 #include "esp_vfs_dev.h"
 // ESP-IDF v6：esp_vfs_usb_serial_jtag.h 移除，VFS 行结尾设置改用 USB-Serial-JTAG 驱动的新 API
 // （esp_vfs_dev_usb_serial_jtag_* → usb_serial_jtag_vfs_*，见迁移指引 6.0/storage）
@@ -21,6 +22,7 @@
 #include "freertos/task.h"
 
 #include "application.h"
+#include "ir/ir_sensor.h"
 #include "lottery/prize_pool.h"
 #include "printer/gbk_encoder.h"
 #include "printer/printer_uart.h"
@@ -692,6 +694,156 @@ static void CmdRstBtn() {
     }
 }
 
+// 状态名（与 IrPass 日志口径一致；纯逻辑层不产生字符串，放这里避免驱动层暴露内部）
+static const char* StateNameIr(IrPassState s) {
+    switch (s) {
+        case IrPassState::kIdle: return "畅通（等待物体）";
+        case IrPassState::kPending: return "出现遮挡，待确认";
+        case IrPassState::kBlocked: return "遮挡中（已计数）";
+        case IrPassState::kClearing: return "刚恢复畅通，判断空隙/结束";
+    }
+    return "?";
+}
+
+// ir [reset | debug on|off] —— 红外避障物体经过计数：状态/统计/接线自检
+// 当前电平用于现场核对极性：遮挡=低时，光束畅通应读到 1；若畅通时读到 0 说明极性反了或模块未接好。
+static void CmdIr(const char* arg) {
+    IrSensor* ir = Application::GetInstance().ir_sensor();
+    if (ir == nullptr || !ir->ready()) {
+        printf("红外避障模块未就绪（看启动日志 IrPass；不影响抽奖/打印）\n");
+        return;
+    }
+    if (strncmp(arg, "reset", 5) == 0) {
+        ir->ResetCounter();
+        printf("红外计数已清零（进行中的经过不打断）\n");
+        return;
+    }
+    if (strncmp(arg, "debug", 5) == 0) {
+        const bool on = (strstr(arg, "off") == nullptr);
+        esp_log_level_set(IrSensor::kLogTag, on ? ESP_LOG_DEBUG : ESP_LOG_INFO);
+        printf("IrPass 明细日志（空隙/毛刺）已%s\n", on ? "打开" : "关闭");
+        return;
+    }
+    const IrSensor::IrStatus st = ir->Status();
+    const IrPassSnapshot& p = st.pass;
+    printf("红外避障: GPIO%d 遮挡=%s  最短有效遮挡 %lld µs  空隙合并窗口 %lld ms\n",
+           (int)IR_OBSTACLE_GPIO, IR_OBSTACLE_BLOCKED_LEVEL == 0 ? "低电平" : "高电平",
+           (long long)IR_MIN_BLOCK_US, (long long)(IR_GAP_MERGE_US / 1000));
+    printf("  当前电平=%d（%s）  状态=%s  任务栈余量=%u B\n", st.raw_level,
+           st.raw_level == IR_OBSTACLE_BLOCKED_LEVEL ? "遮挡中" : "畅通", StateNameIr(p.state),
+           st.stack_high_water);
+    printf("  计数器=%lld  已结束经过=%lld  最短经过 %lld.%01lld ms  最长经过 %lld.%01lld ms\n",
+           (long long)p.count, (long long)p.passes_ended, (long long)(p.shortest_pass_us / 1000),
+           (long long)((p.shortest_pass_us % 1000) / 100), (long long)(p.longest_pass_us / 1000),
+           (long long)((p.longest_pass_us % 1000) / 100));
+    if (p.last_start_us >= 0) {
+        printf("  上次经过: 开机 %lld.%03lld s 开始，经过 %lld.%01lld ms（遮挡 %lld.%01lld ms），"
+               "空隙 %d 个（最大 %lld.%01lld ms）\n",
+               (long long)(p.last_start_us / 1000000), (long long)((p.last_start_us / 1000) % 1000),
+               (long long)(p.last_duration_us / 1000), (long long)((p.last_duration_us % 1000) / 100),
+               (long long)(p.last_blocked_us / 1000), (long long)((p.last_blocked_us % 1000) / 100),
+               p.last_gaps, (long long)(p.last_max_gap_us / 1000),
+               (long long)((p.last_max_gap_us % 1000) / 100));
+    } else {
+        printf("  上次经过: 尚无\n");
+    }
+    printf("  毛刺(已忽略)=%lld  原始边沿(累计)=%lld\n", (long long)p.glitches,
+           (long long)st.raw_edges);
+    printf("  近 1 秒边沿率=%lld/s（畅通时应接近 0）  信号风暴(已暂停中断)=%lld 次  队列溢出=%lld%s\n",
+           (long long)st.edge_rate, (long long)st.storms, (long long)st.queue_overflow,
+           st.queue_overflow ? "（>0：任务被卡）" : "");
+    if (st.noisy) {
+        printf("  ⚠ 输入信号异常（边沿率持续 ≥500/s）：此时计数不可信 —— 光束畅通时不应有边沿。\n");
+        printf("     检查模块供电/接线；OUT 为开漏输出时加 10kΩ 上拉到 3V3；灵敏度电位器调过头会让比较器一直振荡\n");
+    }
+    printf("  用法: ir reset（计数清零）| ir debug on|off（空隙/毛刺明细）\n");
+    printf("        irsim fast|glitch|gaps|chatter|slow|double|hold（模拟波形自检，不接模块也能验）\n");
+}
+
+// irsim <波形> —— 往**与 ISR 同一条队列**注入模拟波形，不接模块也能验证计数逻辑
+// （接模块时请保持光束畅通）。每项打印「期望 vs 实际」；期望值见设计 §6。
+static void CmdIrSim(const char* arg) {
+    IrSensor* ir = Application::GetInstance().ir_sensor();
+    if (ir == nullptr || !ir->ready()) {
+        printf("红外避障模块未就绪（看启动日志 IrPass）\n");
+        return;
+    }
+    struct Wave {
+        const char* name;
+        const char* desc;
+        int expect_count;
+        int expect_gaps;      // 结束后 last_gaps
+        int expect_glitches;  // 毛刺增量
+    };
+    static const Wave waves[] = {
+        {"fast", "遮挡 3 ms（似自由落体）", 1, 0, 0},
+        {"glitch", "遮挡 0.3 ms（电子毛刺）", 0, 0, 1},
+        {"gaps", "10 ms / 空 20 / 10 / 空 40 / 15 ms（一个物体两个空隙）", 1, 2, 0},
+        {"chatter", "8 ms + 边缘 5 次 0.2 ms 抖动", 1, 0, 5},
+        {"slow", "600 ms / 空 300 / 400 ms（慢速物体带孔）", 1, 1, 0},
+        {"double", "5 ms，等 2.5 s，再 5 ms（两个物体）", 2, 0, 0},
+        {"hold", "持续遮挡 3 s", 1, 0, 0},
+    };
+    const Wave* w = nullptr;
+    for (const auto& x : waves) {
+        if (strcmp(arg, x.name) == 0) w = &x;
+    }
+    if (w == nullptr) {
+        printf("用法: irsim <波形>：\n");
+        for (const auto& x : waves) printf("  irsim %-8s %s → 期望计数 +%d\n", x.name, x.desc, x.expect_count);
+        return;
+    }
+    // 注入工具：毫秒级用 vTaskDelay（让出 CPU），微秒级忙等
+    auto block_ms = [ir](int ms) { ir->InjectLevel(true); vTaskDelay(pdMS_TO_TICKS(ms)); ir->InjectLevel(false); };
+    auto block_us = [ir](uint32_t us) { ir->InjectLevel(true); esp_rom_delay_us(us); ir->InjectLevel(false); };
+    auto gap_ms = [](int ms) { vTaskDelay(pdMS_TO_TICKS(ms)); };
+    auto gap_us = [](uint32_t us) { esp_rom_delay_us(us); };
+
+    printf("irsim %s：%s（注入中…）\n", w->name, w->desc);
+    const IrSensor::IrStatus pre = ir->Status();
+    if (pre.noisy) {
+        printf("  ⚠ 输入当前有噪声（边沿率 %lld/s）：自检期间暂停真实中断，只验证判定逻辑；\n"
+               "     真实物体的计数在噪声消除前不可信（见 ir 的异常提示）\n",
+               (long long)pre.edge_rate);
+    }
+    // 自检区间：暂停真实中断 + 状态机从"畅通"起步 → 即使输入脚有噪声，结果也是确定的
+    if (!ir->BeginInjection()) {
+        printf("  注入失败（模块未就绪）\n");
+        return;
+    }
+    // ⚠ 基线必须在**暂停真实中断之后**取：否则暂停前那几毫秒的噪声毛刺会混进"增量"（真机踩到）
+    const IrSensor::IrStatus before = ir->Status();
+    if (strcmp(w->name, "fast") == 0) {
+        block_us(3000);
+    } else if (strcmp(w->name, "glitch") == 0) {
+        block_us(300);
+    } else if (strcmp(w->name, "gaps") == 0) {
+        block_ms(10); gap_ms(20); block_ms(10); gap_ms(40); block_ms(15);
+    } else if (strcmp(w->name, "chatter") == 0) {
+        block_ms(8);
+        for (int i = 0; i < 5; ++i) { gap_us(200); block_us(200); }
+    } else if (strcmp(w->name, "slow") == 0) {
+        block_ms(600); gap_ms(300); block_ms(400);
+    } else if (strcmp(w->name, "double") == 0) {
+        block_ms(5); gap_ms(2500); block_ms(5);
+    } else {  // hold
+        block_ms(3000);
+    }
+    // 等"结束"落定（合并窗口 1 s + 余量）再比对；真实中断在比对**之后**才恢复，
+    // 否则结束前的噪声又会把这次经过的空隙统计搅乱
+    gap_ms(static_cast<int>(IR_GAP_MERGE_US / 1000) + 150);
+    const IrSensor::IrStatus after = ir->Status();
+    const int64_t dc = after.pass.count - before.pass.count;
+    const int64_t dg = after.pass.glitches - before.pass.glitches;
+    // 空隙只在新经过**已结束**时才有意义（glitch 用例没有新经过，last_gaps 沿用上一次的值）
+    const bool gaps_ok = (w->expect_count == 0) || (after.pass.last_gaps == w->expect_gaps);
+    const bool ok = dc == w->expect_count && gaps_ok && dg == w->expect_glitches;
+    printf("  期望 计数 +%d / 空隙 %d / 毛刺 +%d   实际 计数 +%lld / 空隙 %d / 毛刺 +%lld   %s\n",
+           w->expect_count, w->expect_gaps, w->expect_glitches, (long long)dc, after.pass.last_gaps,
+           (long long)dg, ok ? "✓" : "✗（看上方 IrPass 日志；ir debug on 看明细）");
+    ir->EndInjection();
+}
+
 // httptest [path] —— 设备自己向本机 WebServer 发 HTTP 请求（无需外部网络，
 // 用于验证静态页面/captive 跳转/接口是否真的可用；真机排障关键工具）
 static void CmdHttpTest(const char* arg) {
@@ -857,6 +1009,8 @@ static void ProcessLine(char* line) {
                    "ptmpl <json>  pdemo 1|2|3  ptime <epoch>  wifi [scan|set|off]\n"
                    "httptest [GET|POST|PUT|DELETE] [path]  （板内自测 WebServer）\n"
                    "netcfg  （网络负载配置 + 内存余量）  wstat  （WiFi 驱动收发/丢包统计）\n"
+                   "ir  （红外避障物体计数：状态/统计；ir reset 清零；ir debug on|off 明细）\n"
+                   "irsim fast|glitch|gaps|chatter|slow|double|hold  （注入模拟波形自检计数逻辑）\n"
                    "sndplay  sndwin  sndlose  sndtest [Hz] [ms]  sndvol <1-100>\n");
         } else if (strcmp(line, "draw") == 0) CmdDraw();
         else if (strcmp(line, "psample") == 0) CmdPsample();
@@ -889,6 +1043,8 @@ static void ProcessLine(char* line) {
         else if (strncmp(line, "rstbtn", 6) == 0) CmdRstBtn();
         else if (strncmp(line, "btbtn", 5) == 0) CmdBtBtn();
         else if (strncmp(line, "rstmon", 6) == 0) CmdRstMon(line[6] ? line + 7 : "");
+        else if (strncmp(line, "irsim", 5) == 0) CmdIrSim(line[5] ? line + 6 : "");   // 必须排在 "ir" 之前
+        else if (strncmp(line, "ir", 2) == 0) CmdIr(line[2] ? line + 3 : "");
         else if (strncmp(line, "httptest", 8) == 0) CmdHttpTest(line[8] ? line + 9 : "");
         else if (strncmp(line, "pbg", 3) == 0) CmdBgTest(line[3] ? line + 4 : "");
         else if (strcmp(line, "prizes") == 0) CmdPrizes();
