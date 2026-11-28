@@ -4,6 +4,7 @@
 #include <memory>
 
 #include <esp_http_server.h>
+#include <freertos/FreeRTOS.h>   // TaskHandle_t（HttpdTaskHandle）
 
 /// WebServer（设计 §8.1；约 16 个端点 + SPIFFS 静态托管）
 ///
@@ -16,6 +17,9 @@ public:
     static WebServer& GetInstance();
 
     bool Start();
+
+    /// httpd 任务句柄（未启动返回 nullptr）。串口 `netcfg` 用它读任务栈余量。
+    static TaskHandle_t HttpdTaskHandle();
 
 private:
     WebServer() = default;

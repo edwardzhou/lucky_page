@@ -8,6 +8,7 @@
 #include <string>
 
 #include "driver/gpio.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "driver/uart.h"
 #include "esp_log.h"
@@ -15,6 +16,7 @@
 // ESP-IDF v6：esp_vfs_usb_serial_jtag.h 移除，VFS 行结尾设置改用 USB-Serial-JTAG 驱动的新 API
 // （esp_vfs_dev_usb_serial_jtag_* → usb_serial_jtag_vfs_*，见迁移指引 6.0/storage）
 #include "driver/usb_serial_jtag_vfs.h"
+#include "esp_wifi.h"   // esp_wifi_statis_dump（wstat）
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -25,6 +27,8 @@
 #include "lottery/time_source.h"
 #include "wifi/wifi_config.h"
 #include "network/ethernet.h"
+#include "network/net_tuning.h"
+#include "web/web_server.h"
 #include "wifi/wifi_manager.h"
 #include "speaker/speaker_service.h"
 #include "printer/receipt_defaults.h"
@@ -559,6 +563,48 @@ static void CmdEth(const char* arg) {
     printf("  用法: eth dhcp | eth ip <ip> [mask] [gw]    配错静态 IP 可连 WiFi 热点 192.168.4.1 改回\n");
 }
 
+// netcfg —— 网络负载配置与内存余量（设计 specs/2026-11-28-net-load-tuning.md）
+// 用途：① 验证"defaults 写了"是否真的在设备上生效（已生成的 sdkconfig 不会随 defaults 更新，别信文件）；
+//       ② 并发压测前后各读一次，内部 RAM 不应明显下降（没有泄漏）。
+// 打印的都是编译期常量 + 运行期堆，不触发任何网络操作。
+static void CmdNetCfg() {
+    const TaskHandle_t httpd = WebServer::HttpdTaskHandle();
+    const unsigned stack_free = httpd != nullptr ? (unsigned)uxTaskGetStackHighWaterMark2(httpd) : 0;
+    printf("网络负载配置（编译期生效值；改 sdkconfig.defaults 后要删 sdkconfig 重建才生效）\n");
+    printf("  httpd: 会话 %d / backlog %d / 收 %ds 发 %ds / 静态分块 %d B / 任务栈余量 %u B\n",
+           net_tuning::kHttpdSessions, net_tuning::kHttpdBacklog, net_tuning::kRecvTimeoutS,
+           net_tuning::kSendTimeoutS, net_tuning::kFileChunkBytes, stack_free);
+    printf("  lwip: socket %d / 活动TCP %d / 监听 %d / accept队列 %d / recv队列 %d / 窗口 %d B\n",
+           CONFIG_LWIP_MAX_SOCKETS, CONFIG_LWIP_MAX_ACTIVE_TCP, CONFIG_LWIP_MAX_LISTENING_TCP,
+           CONFIG_LWIP_TCP_ACCEPTMBOX_SIZE, CONFIG_LWIP_TCP_RECVMBOX_SIZE, CONFIG_LWIP_TCP_WND_DEFAULT);
+    printf("  UDP: PCB %d / 收包队列 %d    热点: 接入 %d / DHCP池 %d\n",
+           CONFIG_LWIP_MAX_UDP_PCBS, CONFIG_LWIP_UDP_RECVMBOX_SIZE, net_tuning::kApMaxClients,
+           CONFIG_LWIP_DHCPS_MAX_STATION_NUM);
+    printf("  wifi: RX缓冲 静态 %d 动态 %d / 缓冲优先进PSRAM: %s\n",
+           CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM, CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM,
+#ifdef CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP
+           "是"
+#else
+           "否"
+#endif
+    );
+    printf("内存: 内部RAM 余 %u KB（历史最低 %u KB / 最大空闲块 %u KB）  PSRAM 余 %u KB\n",
+           (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+           (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+           (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+           (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    printf("  预算: 会话 %d + 其它socket %d ≤ socket %d；热点接入 %d ≤ DHCP池 %d（net_tuning.h 编译期断言）\n",
+           net_tuning::kHttpdSessions, net_tuning::kOtherSockets, CONFIG_LWIP_MAX_SOCKETS,
+           net_tuning::kApMaxClients, CONFIG_LWIP_DHCPS_MAX_STATION_NUM);
+}
+
+// wstat —— WiFi 驱动统计（收发包/缓冲丢弃计数，由 esp_wifi_statis_dump 打到日志）。
+// 用途：大流量下设备"失聪"（ping 不通、TCP 等不到 ACK）时，看是驱动层丢了还是链路问题。
+static void CmdWifiStat() {
+    const esp_err_t e = esp_wifi_statis_dump(WIFI_STATIS_BUFFER | WIFI_STATIS_RXTX);
+    printf("WiFi 驱动统计: %s（明细见上方日志）\n", esp_err_to_name(e));
+}
+
 // ethdbg —— 读 W5500 寄存器原始值（链路一直断时用它区分"PHY 无链路"与"驱动没起来"）
 static void CmdEthDbg() {
     printf("W5500: %s\n", ethernet::DebugInfo().c_str());
@@ -810,6 +856,7 @@ static void ProcessLine(char* line) {
                    "pflow off|cts|rts|both  pswap  pprobe  ppins  pscan\n"
                    "ptmpl <json>  pdemo 1|2|3  ptime <epoch>  wifi [scan|set|off]\n"
                    "httptest [GET|POST|PUT|DELETE] [path]  （板内自测 WebServer）\n"
+                   "netcfg  （网络负载配置 + 内存余量）  wstat  （WiFi 驱动收发/丢包统计）\n"
                    "sndplay  sndwin  sndlose  sndtest [Hz] [ms]  sndvol <1-100>\n");
         } else if (strcmp(line, "draw") == 0) CmdDraw();
         else if (strcmp(line, "psample") == 0) CmdPsample();
@@ -835,6 +882,8 @@ static void ProcessLine(char* line) {
         } else if (strncmp(line, "pdemo ", 6) == 0) CmdPdemo(line + 6);
         else if (strncmp(line, "ptime ", 6) == 0) CmdPtime(line + 6);
         else if (strncmp(line, "wifi", 4) == 0) CmdWifi(line[4] ? line + 5 : "");
+        else if (strcmp(line, "netcfg") == 0) CmdNetCfg();
+        else if (strcmp(line, "wstat") == 0) CmdWifiStat();
         else if (strncmp(line, "ethdbg", 6) == 0) CmdEthDbg();
         else if (strncmp(line, "eth", 3) == 0) CmdEth(line[3] ? line + 4 : "");
         else if (strncmp(line, "rstbtn", 6) == 0) CmdRstBtn();

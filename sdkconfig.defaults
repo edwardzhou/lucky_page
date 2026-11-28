@@ -19,13 +19,23 @@ CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 
-# --- WiFi（裁剪内存占用） ---
+# --- WiFi（2026-11-28 网络负载调优，移植自 esp32-dmx-relay；设计 specs/2026-11-28-net-load-tuning.md）---
+# RX 缓冲：静态 4→8（每个约 1.6KB 内部 RAM，RX 缓冲必须可 DMA）、动态 8→32（按需分配，优先落 PSRAM；IDF 默认值）。
+# 原值是"裁剪内存占用"：多台手机并发访问时突发流量会吃光 RX 缓冲。
+# 静态 8 的下限由驱动检查决定：RX_BA_WIN（16）≤ 动态 RX 且 ≤ 2 × 静态 RX（8×2）——只改一头会编译失败。
+# 动态 32 的依据（2026-11-28 真机，串口 wstat）：18 路大页面压测时动态 RX 缓冲 =16，每轮有近百次收包
+# 因拿不到缓冲被驱动丢弃（丢的是 ACK/ARP/ICMP 请求）→ 设备"失聪"几十秒、各流一起等重传。
 CONFIG_ESP_WIFI_ENABLED=y
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
-CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
-CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
-CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=8
-CONFIG_ESP_WIFI_RX_BA_WIN=6
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+# TX 缓冲 8/8 → IDF 默认 16/32（= 源项目的实际生效值）。Kconfig 原文："upper layer can deliver frames faster
+# than WiFi layer can transmit. In these cases, we may run out of TX buffers"——18 路并发时 lwIP 交帧的速度远超空口。
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=32
+# AMPDU 收发窗口。RX_BA_WIN 原 6：IDF Kconfig 明文"PSRAM 优先分配 WiFi/LWIP 内存时，默认且**最小**应为 16
+# （吞吐与兼容性）"——本项目正开着 SPIRAM_TRY_ALLOCATE_WIFI_LWIP，却裁到 6。按文档回到 16
+# （注意：它必须与动态 RX 缓冲同步放大——每批聚合帧最多占 RX_BA_WIN 个缓冲）。
+CONFIG_ESP_WIFI_RX_BA_WIN=16
 CONFIG_ESP_WIFI_TX_BA_WIN=6
 CONFIG_ESP_WIFI_RX_MGMT_BUF_NUM_DEF=2
 CONFIG_ESP_WIFI_MGMT_SBUF_NUM=12
@@ -33,22 +43,34 @@ CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_EXTRA_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 
-# --- LWIP ---
-CONFIG_LWIP_MAX_SOCKETS=16
-CONFIG_LWIP_MAX_ACTIVE_SOCKETS=16
-CONFIG_LWIP_MAX_LISTENING_TCP=4
+# --- LWIP（连接容量：原值只够 12 条 httpd 会话，第 13 条连接被 RST —— 2026-11-28 真机压测复现）---
+# ⚠ 已生成的 sdkconfig / sdkconfig.eth 不会随本文件更新（升级要删掉重建）；
+#   烧录后用串口 netcfg 读设备实际值核对，不要信"defaults 写了"。
+# socket：httpd 28 会话 + 1 监听 + DNS + SNTP + HTTP 客户端 + 余量（原 16 = httpd 12 + 监听 + DNS + SNTP，已占满）
+CONFIG_LWIP_MAX_SOCKETS=36
+# 活动连接的 TCP PCB 上限 —— 这才是真正起作用的"连接池"上限：IDF 的 lwIP 是 MEMP_MEM_MALLOC=1（堆分配），
+# MEMP_NUM_TCP_SEG / PBUF / PBUF_POOL_SIZE 那些"池大小"宏不起作用（源项目加的三个 -D 是空操作，本项目不搬）。
+CONFIG_LWIP_MAX_ACTIVE_TCP=36
+CONFIG_LWIP_MAX_LISTENING_TCP=8
 CONFIG_LWIP_TCP_MSL=30000
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2920
-CONFIG_LWIP_TCP_WND_DEFAULT=2920
-CONFIG_LWIP_TCP_RECVMBOX_SIZE=4
-CONFIG_LWIP_TCP_ACCEPTMBOX_SIZE=4
-CONFIG_LWIP_MAX_UDP_PCBS=4
-CONFIG_LWIP_UDP_RECVMBOX_SIZE=4
+# 发送/接收窗口 2920→11680（8 个 MSS 在途）。原值只有 2 个 MSS，再叠加 2KB 分块的小尾巴被 Nagle 压住，
+# 大页面吞吐忽快忽慢（真机实测最坏 5KB/s）。缓冲按需分配，空闲连接不占内存。
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11680
+CONFIG_LWIP_TCP_WND_DEFAULT=11680
+# accept 队列必须 ≥ httpd backlog（28），否则超额连接被 lwIP 直接 RST；收包队列 4→10
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=10
+CONFIG_LWIP_TCP_ACCEPTMBOX_SIZE=28
+# UDP PCB：原 4 恰好被"AP DHCP 服务 + DHCP 客户端 + DNS + SNTP"用满，零余量 → 8
+CONFIG_LWIP_MAX_UDP_PCBS=8
+# UDP 收包队列：原 4，12 路并发 DNS 查询真机实测丢 1 个 → 16（每格只是一个指针）
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=16
 CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=16
-CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=2560
-CONFIG_LWIP_DHCPS_MAX_STATION_NUM=4
+# 热点 DHCP 地址池：必须 ≥ ap.max_connection（network/net_tuning.h 有编译期断言）。池满时 lwIP 静默踢最旧租约，
+# 手机表现为"连着热点却打不开 192.168.4.1"
+CONFIG_LWIP_DHCPS_MAX_STATION_NUM=8
 CONFIG_LWIP_LOOPBACK_MAX_PBUFS=0
-CONFIG_LWIP_TCP_QUEUE_OOSEQ=n
+# 已删除：CONFIG_LWIP_MAX_ACTIVE_SOCKETS（IDF 6.1 无此符号，从未生效）；
+#         CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=2560 与 CONFIG_LWIP_TCP_QUEUE_OOSEQ=n（回 IDF 默认 3072 / y，与源项目一致）
 
 # --- mbedTLS ---
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
@@ -59,10 +81,11 @@ CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=2048
 CONFIG_SPIFFS_MAX_PARTITIONS=1
 CONFIG_SPIFFS_GC_MAX_RUNS=4
 
-# --- HTTPD（WebServer 用；端点较多，URI handler 上限调高） ---
+# --- HTTPD（WebServer 用） ---
+# 会话数 / backlog / 超时不在这里：httpd_config_t 在 web_server.cc 的 Start() 里按 network/net_tuning.h 设定。
+# MAX_URI_HANDLERS 已删除（IDF 6.1 无此符号）；运行期由 kMaxUriHandlers=64 设定并有编译期护栏。
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_HTTPD_MAX_URI_LEN=256
-CONFIG_HTTPD_MAX_URI_HANDLERS=32
 
 # --- FreeRTOS / 系统 ---
 CONFIG_CXX_EXCEPTIONS=y

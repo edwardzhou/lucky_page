@@ -113,6 +113,17 @@ const char* WifiModeName(WifiMode m);
 /// 第 attempt 次（从 1 起）重连的退避毫秒数：1s 起指数翻倍，上限 60s
 int WifiBackoffMs(int attempt);
 
+/// 热点有客户端时，**后台**重连的让路间隔（毫秒）；到点复查，客户端一离开就恢复重连。
+constexpr int kWifiApBusyRetryMs = 5000;
+
+/// 后台重连是否要给热点让路（移植自 esp32-dmx-relay，设计 specs/2026-11-28-net-load-tuning.md）。
+/// 背景：`esp_wifi_connect()` 未固定 BSSID 时会先扫全信道，APSTA 下这段时间 AP 不广播 beacon，
+/// 手机上的网页会卡死/断开；退避重连周而复始，就是现场说的"热点反复消失"。
+/// 规则：`ap_clients > 0` 且**不是**用户发起 → 返回 `kWifiApBusyRetryMs`（等这么久再复查）；
+///       否则返回 0（立即重连）。`ap_clients < 0` 表示查询失败（非 AP 模式 / WiFi 未起），按没有客户端处理。
+/// 用户在页面上主动发起的连接（ConnectTo / reconnect）不等：他们正在等结果，不能被热点上的其它手机拖住。
+int WifiRetryDeferMs(bool user_initiated, int ap_clients);
+
 /// RSSI → 信号格 0..4（0 表示未连接/不可用）
 uint8_t WifiRssiToBars(int rssi);
 

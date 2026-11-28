@@ -24,6 +24,7 @@
 
 #include "application.h"
 #include "lottery/time_source.h"
+#include "network/net_tuning.h"
 #include "settings.h"
 #include "wifi/dns_server.h"
 
@@ -31,7 +32,6 @@
 
 static constexpr const char* kApPass = "12345678";
 static constexpr int kApChannel = 6;
-static constexpr int kApMaxConn = 4;
 /// 已关联 AP 后等待 DHCP/IP 的上限；到点仍无 IP 判为 dhcp 失败，不让 pending 永久挂住
 static constexpr uint64_t kDhcpTimeoutUs = 20ULL * 1000 * 1000;
 
@@ -266,18 +266,47 @@ void CommitConnectedCredentials(const std::string& ssid, const std::string& pass
     }
 }
 
+/// 热点当前的客户端数；查询失败（非 AP 模式 / WiFi 未起）返回 -1。调用方不持锁。
+int ApClientCount() {
+    wifi_sta_list_t stas = {};
+    if (esp_wifi_ap_get_sta_list(&stas) != ESP_OK) return -1;
+    return (int)stas.num;
+}
+
+/// 热点有客户端 → 睡一个让路间隔并返回 true（调用方据此跳过本轮重连）；否则返回 false。
+/// *logged 保证一次连续推迟只打一条日志。
+bool WaitIfApBusy(bool* logged) {
+    const int defer_ms = WifiRetryDeferMs(false, ApClientCount());
+    if (defer_ms <= 0) return false;
+    if (!*logged) {
+        ESP_LOGI(TAG, "热点上有客户端，后台重连推迟（每 %d 秒复查，客户端离开后恢复）", defer_ms / 1000);
+        *logged = true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(defer_ms));
+    return true;
+}
+
 // 指数退避重连任务：连不上不刷屏、不阻塞任何人
+//
+// 热点让路（2026-11-28 移植自 esp32-dmx-relay，策略 WifiRetryDeferMs）：esp_wifi_connect() 未固定 BSSID
+// 时会先扫全信道，这段时间 AP 不广播 beacon —— 正连着热点的手机网页卡死/断开；退避重连周而复始，
+// 就是现场说的"热点反复消失"。所以**后台**重连在 AP 有客户端时推迟，客户端一离开就恢复且不重等退避；
+// 用户发起的连接（ConnectTo / reconnect）不等 —— 他们正在等结果。
 void RetryTask(void*) {
+    bool backoff_done = false;   // 本轮退避已等完（被热点客户端推迟后只做 5s 复查，不重等退避）
+    bool defer_logged = false;   // 一次推迟只打一条日志
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!s_sta_running) continue;
-        if (s_user_disconnected) continue;   // 用户主动断开：不许自动连回来
+        if (!backoff_done) vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!s_sta_running) { backoff_done = false; continue; }
+        if (s_user_disconnected) { backoff_done = false; continue; }   // 用户主动断开：不许自动连回来
         wifi_ap_record_t ap = {};
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             s_retry = 0;
+            backoff_done = false;
+            defer_logged = false;
             continue;   // 已连上
         }
-        if (s_retry == 0) continue;   // 未处于失败态
+        if (s_retry == 0) { backoff_done = false; continue; }   // 未处于失败态
         Lock();
         const bool user_pending = s_connect_pending;
         // 候选列表会在主线程被重赋值（连上落盘 / 重排 / 删除）：**按值拷贝**，不在锁外持有引用
@@ -285,6 +314,11 @@ void RetryTask(void*) {
         const WifiSavedNetwork current =
             (s_cand_index < cand_count) ? s_candidates[s_cand_index] : WifiSavedNetwork{};
         Unlock();
+        if (!user_pending && WaitIfApBusy(&defer_logged)) {
+            backoff_done = true;
+            continue;
+        }
+        defer_logged = false;
         int delay_s = WifiBackoffMs(s_retry) / 1000;
         // 同一网络试满 3 次仍失败 → 换下一个已保存网络（多店铺/多 SSID 场景）。
         // 用户发起的连接不换网络：它有自己的判负策略（WifiUserAttemptShouldFail）。
@@ -298,12 +332,21 @@ void RetryTask(void*) {
             ApplyDriverConfig(next.ssid, next.password);
             SetState(WifiStaState::kConnecting);
             esp_wifi_connect();
+            backoff_done = false;
             continue;
         }
-        ESP_LOGW(TAG, "STA 重连（第 %d 次，%d s 后，当前 \"%s\"）", s_retry, delay_s,
-                 user_pending ? s_connect_target.c_str() : current.ssid.c_str());
-        vTaskDelay(pdMS_TO_TICKS(WifiBackoffMs(s_retry)));
+        if (!backoff_done) {
+            ESP_LOGW(TAG, "STA 重连（第 %d 次，%d s 后，当前 \"%s\"）", s_retry, delay_s,
+                     user_pending ? s_connect_target.c_str() : current.ssid.c_str());
+            vTaskDelay(pdMS_TO_TICKS(WifiBackoffMs(s_retry)));
+        }
+        backoff_done = false;
         if (!s_sta_running) continue;
+        // 等退避的这段时间热点可能有客户端连上来：发起前再看一眼
+        if (!user_pending && WaitIfApBusy(&defer_logged)) {
+            backoff_done = true;
+            continue;
+        }
         // 发起前置 kConnecting：让"连接中"状态真实，扫描/新连接的白名单才可靠
         SetState(WifiStaState::kConnecting);
         esp_wifi_connect();
@@ -848,7 +891,9 @@ esp_err_t Start() {
     // ⚠️ 信道必须为 0（自动跟随 STA 信道）——借鉴 page-player：
     // 写死信道在 APSTA 下会因运行时信道切换导致 STA auth 失败（真机教训）
     apc.ap.channel = 0;
-    apc.ap.max_connection = kApMaxConn;
+    // 同时接入上限取 net_tuning::kApMaxClients（8）：必须 ≤ DHCP 地址池，net_tuning.h 有编译期断言 ——
+    // 池满时 lwIP 会静默删除最旧租约，被踢掉 IP 的手机表现为"连着热点却打不开 192.168.4.1"
+    apc.ap.max_connection = net_tuning::kApMaxClients;
     apc.ap.authmode = WIFI_AUTH_WPA_WPA2_PSK;
 
     auto& s = Settings::GetInstance();

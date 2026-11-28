@@ -8,7 +8,10 @@
 #include <vector>
 
 #include <cJSON.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>   // xTaskGetHandle（按任务名取 httpd 句柄）
 
 #include "application.h"
 #include "lottery/draw_record.h"
@@ -36,6 +39,7 @@
 #include "printer/receipt_render.h"
 #include "printer/receipt_template.h"
 #include "network/ethernet.h"
+#include "network/net_tuning.h"
 #include "settings.h"
 #include "wifi/wifi_config.h"
 #include "wifi/wifi_manager.h"
@@ -51,6 +55,11 @@ static constexpr int kSyncTimeoutMs = 2000;
 // 本次因新增 3 条 /api/adjust 路由，把 31+2=33 顶破了原来是 32 的上限。
 // 对策：① 留足余量；② 编译期 static_assert（见 Start() 内），让超限在编译期就暴露。
 static constexpr size_t kMaxUriHandlers = 64;   // 2026-10-26 素材库/页面内容/自定义音效
+
+// httpd 任务名：IDF 6.1 在 esp_http_server/src/httpd_main.c 里**写死**为 "httpd"
+// （httpd_config_t 没有任务名字段）。IDF 没有"取 httpd 任务句柄"的公开 API，
+// 串口 netcfg 读任务栈余量时按这个名字用 xTaskGetHandle() 找。升级 IDF 后若改名，netcfg 会打印 0。
+static constexpr const char* kHttpdTaskName = "httpd";
 
 // MainSync：把任务投到主线程并同步取回 string 结果（D23"重读"路径）
 // 单层类型擦除，勿嵌套泛型 lambda（曾把此文件写到 79 万行）
@@ -108,6 +117,34 @@ esp_err_t WebServer::SendError(httpd_req_t* req, const std::string& msg, int sta
     return SendJson(req, JsonDump(root), status);
 }
 
+// 分块发送已打开的文件（httpd 的 chunked 编码），发完补结束块。
+// 分块 = net_tuning::kFileChunkBytes（4KB）：2KB 小于 2 个 MSS，每块"1 个整段 + 1 个小尾巴"，
+// 小尾巴被 Nagle 压住等对端的延迟 ACK（主机最多 200ms）→ 大页面吞吐忽快忽慢（2026-11-28 真机最坏 5KB/s）。
+// 缓冲走 PSRAM 暂存（铁律 5：KB 级缓冲不放栈）；分配失败退回 2KB 栈缓冲 —— 功能不变，只是慢回去（降级不 abort）。
+static esp_err_t SendFileInChunks(httpd_req_t* req, FILE* f) {
+    constexpr size_t kFallbackBytes = 2048;
+    void* big = heap_caps_malloc(net_tuning::kFileChunkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (big == nullptr) {
+        ESP_LOGW(TAG, "分块缓冲分配失败（%d B），退回 %u B 栈缓冲", net_tuning::kFileChunkBytes,
+                 (unsigned)kFallbackBytes);
+    }
+    char small[kFallbackBytes];
+    char* buf = big != nullptr ? static_cast<char*>(big) : small;
+    const size_t cap = big != nullptr ? (size_t)net_tuning::kFileChunkBytes : sizeof(small);
+
+    esp_err_t result = ESP_OK;
+    size_t n;
+    while ((n = fread(buf, 1, cap, f)) > 0) {
+        if (httpd_resp_send_chunk(req, buf, (ssize_t)n) != ESP_OK) {
+            result = ESP_FAIL;   // 对端断开 / 发送超时：只结束本请求
+            break;
+        }
+    }
+    if (result == ESP_OK) result = httpd_resp_send_chunk(req, nullptr, 0);
+    if (big != nullptr) heap_caps_free(big);
+    return result;
+}
+
 esp_err_t WebServer::SendFile(httpd_req_t* req, const char* path) {
     FILE* f = fopen(path, "rb");
     if (f == nullptr) {
@@ -124,16 +161,9 @@ esp_err_t WebServer::SendFile(httpd_req_t* req, const char* path) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
     httpd_resp_set_hdr(req, "Pragma", "no-cache");
     httpd_resp_set_hdr(req, "Expires", "0");
-    char buf[2048];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-        if (httpd_resp_send_chunk(req, buf, (ssize_t)n) != ESP_OK) {
-            fclose(f);
-            return ESP_FAIL;
-        }
-    }
+    const esp_err_t result = SendFileInChunks(req, f);
     fclose(f);
-    return httpd_resp_send_chunk(req, nullptr, 0);
+    return result;
 }
 
 // ============================ 抽奖 / 状态 ============================
@@ -808,16 +838,9 @@ esp_err_t WebServer::SdDownloadHandler(httpd_req_t* req) {
     if (f == nullptr) return SendError(req, "文件不存在", 404);
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    char buf[2048];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-        if (httpd_resp_send_chunk(req, buf, (ssize_t)n) != ESP_OK) {
-            fclose(f);
-            return ESP_FAIL;
-        }
-    }
+    const esp_err_t result = SendFileInChunks(req, f);   // 与静态页面同一分块策略
     fclose(f);
-    return httpd_resp_send_chunk(req, nullptr, 0);
+    return result;
 }
 
 esp_err_t WebServer::SdDeleteHandler(httpd_req_t* req) {
@@ -1815,16 +1838,20 @@ bool WebServer::Start() {
     // 长中文路径（encodeURIComponent 后 1 字 ≈ 9 字节）需要更长的 URI 缓冲；
     // 默认 512 会让多级中文目录直接 414（评审 42 真机发现）
     config.max_uri_len = 1024;
-    // 浏览器在编辑模板时会连发请求（每敲一键一次预览）。默认 max_open_sockets=7，
-    // 连接一多就直接失败；LRU 清理让服务端优先回收最久未用的连接而不是拒绝新连接。
-    config.max_open_sockets = 12;
+    // 网络负载（specs/2026-11-28-net-load-tuning.md，移植自 esp32-dmx-relay；数值与预算断言见 network/net_tuning.h）：
+    // IDF 默认 7 会话、此前 12 —— 第 13 条连接即被 RST（2026-11-28 真机：18 路并发只有 7~10 条成功）。
+    config.max_open_sockets = net_tuning::kHttpdSessions;
+    config.backlog_conn = net_tuning::kHttpdBacklog;
+    // 会话满时回收最久未用的连接而不是拒绝新连接（浏览器编辑模板时会连发预览请求）
     config.lru_purge_enable = true;
-    config.backlog_conn = 12;
+    // 单任务 httpd：一个慢连接占住的时间就是"全员等待"的时长。请求头 6s 足够（弱链路手机省电下也 < 2s），
+    // 发送 12s 给 64KB 小票页留余量；默认 5s 在弱 WiFi 下会把大页面掐断。
+    config.recv_wait_timeout = net_tuning::kRecvTimeoutS;
+    config.send_wait_timeout = net_tuning::kSendTimeoutS;
     // ⚠️ 关键：ESP-IDF 默认只做「精确匹配」，通配 URI（/*）必须显式启用匹配函数，
     // 否则 /* 被当作字面量 → 所有静态页面 404 "Nothing matches the given URI"（真机踩坑）
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.stack_size = 10240;
-    config.lru_purge_enable = true;
 
     if (httpd_start(&server_, &config) != ESP_OK) {
         ESP_LOGE(TAG, "HTTP 服务启动失败");
@@ -1933,4 +1960,8 @@ bool WebServer::Start() {
 WebServer& WebServer::GetInstance() {
     static WebServer instance;
     return instance;
+}
+
+TaskHandle_t WebServer::HttpdTaskHandle() {
+    return xTaskGetHandle(kHttpdTaskName);   // 未启动 / 已停止时返回 nullptr
 }

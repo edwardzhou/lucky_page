@@ -167,6 +167,12 @@ int WifiBackoffMs(int attempt) {
     return ms > kCap ? kCap : ms;
 }
 
+int WifiRetryDeferMs(bool user_initiated, int ap_clients) {
+    // 查询失败（负数）视为没有客户端：宁可热点卡一下，也不能让 STA 永远连不回来
+    if (user_initiated || ap_clients <= 0) return 0;
+    return kWifiApBusyRetryMs;
+}
+
 uint8_t WifiRssiToBars(int rssi) {
     if (rssi == 0) return 0;       // 未连接
     if (rssi >= -55) return 4;

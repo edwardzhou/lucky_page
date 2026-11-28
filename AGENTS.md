@@ -145,6 +145,7 @@ TTL 热敏打印机出票；Web 页面配置奖池/小票版式/Logo/标定/WiFi
 | SD 卡 | 第 9 页 `sdcard.html`：文件管理（列表/上传/下载/删除/重命名/新建目录/挂载卸载）；**有卡时素材优先存 SD**（`/sdcard/lucky/{assets,sounds}`），无卡回落 flash 槽；接口 `/api/sdcard/*`；FATFS **CP936** + `storage/sd_name_codec` 做 UTF-8↔GBK；`HTTPD_MAX_URI_LEN=1024`（长中文路径） |
 | **配网能力**（移植自 esp32-dmx-relay，2026-11-28）| ① **连上才保存**：`PUT /api/wifi` → `wifi_manager::ConnectTo`，拿到 IP 才落盘（GOT_IP 事件经 `Application::Schedule` 投主线程写 Settings，Settings 归主线程所有）；**错密码不会保存、不会重启后反复试**；`ApplySta` 已删除。② **失败分类**：纯函数 `wifi/wifi_connect_error.{h,cc}`（`auth` {2,14,15,23,202,204} / `not_found` 201 / `dhcp` 已关联 20s 无 IP / `timeout` / `other`），`GET /api/wifi` 回 `connect_pending/connect_target/connect_error/connect_error_reason`（**用户发起那次的冻结结果**，后台重连不覆盖）+ `last_error/last_error_reason`（后台）；认证失败立即判负、其它最多 3 次。③ **首次配网提示**：`needs_net_setup` = WiFi 已起 && 未保存 && 未连接；`net-setup-prompt.js` 在 8 个页面（除 wifi.html）**自动判定**（模块自己调 `maybePrompt`，页面不用管），会话一次（sessionStorage）/「不再提示」（localStorage）。④ `POST /api/wifi/cancel`（取消/清除失败）、`POST /api/wifi/promote`（纯重排，不要密码）；串口 `wifi cancel`。⑤ **已连接/连接在途时拒绝新连接**（同扫描白名单；提示先「断开」，凭据保留，新网络连不上后台自动连回）—— 不做源项目的"预扫描+回滚"，因为本项目禁止已连接时扫描 |
 | 宽度 | **6 页统一 `--w-page:760px`**；唯一例外是小票编辑页 `body.wide`（要与属性栏并排）。WiFi 页曾短暂用 480px 窄列（artnet 观感），用户要求"与其他页一致"后已取消 → **宽度例外必须显式枚举进断言**（`mobile_layout_check.py` 的 `WANT` 表 + `web_smoke.py` 真机复核），不能悄悄放宽 |
+| **网络负载配置**（移植自 esp32-dmx-relay，2026-11-28，评审 `reviews/2026-11-28-net-load-tuning.md`）| **改前真机基线**：18 路并发拉首页只有 10/18、9/18 成功、小票页 7/18（其余 `ConnectionResetError`），单连接吞吐忽快忽慢（最坏 5KB/s），12 路并发 DNS 丢 1 个。**现值**：httpd 会话/backlog **28/28**、收 6s 发 12s、静态分块 **4KB**（PSRAM 暂存，失败退回 2KB 栈）；lwip socket **36** / 活动 TCP **36** / 监听 8 / accept 队列 **28** / recv 队列 10 / 收发窗口 **11680** / UDP PCB **8** / UDP 收包队列 16 / DHCP 池 **8**；WiFi RX 缓冲 **静态 8 / 动态 32**、TX **16/32**、RX BA 窗口 **16**；热点接入 **8**。**改后**：首页 18×3、小票页 18×4 全 18/18，单连接 64 / 219 / 182 KB/s，DNS 并发 12/12。常量单一来源 `network/net_tuning.h`（**7 条编译期断言**锁死"会话 ≤ socket ≤ TCP PCB、accept 队列 ≥ backlog、接入 ≤ DHCP 池、窗口 ≥ 分块、RX BA ≥ 16、动态 RX ≥ 2×RX BA"）。**串口 `netcfg` 读设备实际生效值 + 内存余量，`wstat` 读 WiFi 驱动收发/缓冲失败计数** —— 改 defaults 后一律以 `netcfg` 为准 |
 | 风险操作验证纪律 | "真的断开一次""真的设静态 IP"这类会改变可达性的验证**走串口**，HTTP 只测校验负例与可逆项（改热点名只影响 AP 接口，安全）|
 
 ### 1.8 S3-ETH 板型（Waveshare ESP32-S3-ETH，板载 W5500；2026-11-28 移植自 esp32-dmx-relay）
@@ -186,11 +187,14 @@ main/
   boards/esp32s3_lucky/config.h 默认板（N16R8）引脚 + 冲突 static_assert
   boards/esp32s3_eth/config.h   Waveshare ESP32-S3-ETH 引脚（用户选定）+ 板载资源占位 static_assert
   network/ethernet.{h,cc}   以太网服务：S3-ETH 板型 = W5500 驱动 + 默认路由策略；其它板型 = 桩
-  wifi/wifi_manager.{h,cc}  AP+STA 管理、退避重连、异步扫描、断开/重连、热点改名、静态 IP、
+  network/net_tuning.h      网络负载预算：httpd 会话/超时/分块、热点接入上限的常量 + 编译期断言（对 sdkconfig）
+  wifi/wifi_manager.{h,cc}  AP+STA 管理、退避重连（热点有客户端时后台重连让路 WifiRetryDeferMs）、异步扫描、断开/重连、热点改名、静态 IP、
                             ConnectTo（连上才保存）/ CancelConnect / PromoteSaved、DHCP 超时判定
   wifi/wifi_config.{h,cc}   纯函数层（凭据/热点名/IPv4 与静态 IP 校验、状态白名单、退避、JSON、NeedsNetSetup、
-                            以太网默认网关 / 静态配置解析 Ipv4DefaultGateway / ResolveEthStaticConfig）
+                            以太网默认网关 / 静态配置解析 Ipv4DefaultGateway / ResolveEthStaticConfig / 后台重连让路 WifiRetryDeferMs）
   wifi/wifi_connect_error.{h,cc} 纯函数层：连接失败分类（IsWifiAuthFailure / ClassifyWifiDisconnect / 重试策略）
+  wifi/dns_response.h       纯函数层：捕获门户 DNS 应答构造 BuildDnsResponse（A → 热点网关，其它 NOERROR 空答案，丢 EDNS0）
+  wifi/dns_server.{h,cc}    捕获门户 DNS 任务（1s 收包超时；Stop 等任务退出再关 fd；不打每包日志）
   printer/
     printer_uart.{h,cc}     UART 收发、纸尽探测、pdump 抓帧（**只保留最后 1024B**）
     printer_service.{h,cc}  打印任务（互斥+任务通知）、缺纸跳过、整帧日志
@@ -238,6 +242,8 @@ sdkconfig.defaults          默认板型（lucky 板）的 sdkconfig 默认值
 sdkconfig.defaults.eth      S3-ETH 变体叠加项（BOARD_TYPE_ETH + esp_eth SPI）
 scripts/wifi_connect_test.mjs          wifi-connect.js 纯逻辑单测（node，不需设备/浏览器）
 scripts/net_setup_prompt_test.mjs      配网提示模块单测 + 9 页接线断言（node）
+scripts/http_load_test.py     HTTP 并发压测（整页 18 路并发 + 单连接吞吐；只发 GET，不出纸）
+scripts/captive_portal_test.py  Captive Portal 探测路径 302 + DNS A/AAAA 应答 + 并发 DNS（真机）
 ```
 
 ---
@@ -419,6 +425,30 @@ scripts/net_setup_prompt_test.mjs      配网提示模块单测 + 9 页接线断
     DHCP、以太网 ApplyIpSettings、多条带 `%s` 的日志 —— 4096 B 的栈在 S3-ETH 真机上溢出重启
     （`A stack overflow in task console`，回溯 CORRUPTED 看不出谁）。给救援通道多留栈（现 8192），
     新增走控制台的长链路时同步核对 `console_cmd_start()` 的栈。
+33. **"连接池"在 IDF 的 lwIP 里只有 `CONFIG_LWIP_MAX_ACTIVE_TCP` 真正管用**：IDF 6.1 的 `lwipopts.h` 是
+    `MEMP_MEM_MALLOC 1`，`memp.c` 走 `mem_malloc`，`MEMP_NUM_TCP_SEG / MEMP_NUM_PBUF / PBUF_POOL_SIZE`
+    这些"池大小"编译宏**不起作用**（源项目加了三个 `-D`，实为空操作，本项目不搬）。同类"写了从未生效"的还有
+    `CONFIG_LWIP_MAX_ACTIVE_SOCKETS`、`CONFIG_HTTPD_MAX_URI_HANDLERS`（IDF 6.1 无此符号，已从 defaults 删除）。
+    → 新增任何 Kconfig 项前先 `Select-String` 一遍 IDF 的 `Kconfig*` 确认符号存在；连接容量改完用 `netcfg` 读设备。
+34. **sdkconfig.defaults 只对"未定义"的符号生效**：已生成的 `sdkconfig` / `sdkconfig.eth` 里的旧值不会更新
+    （`reconfigure`、`clean` 都不行）。改了 defaults（尤其网络/PSRAM 这类）必须删掉这两个文件重新生成，
+    再看**构建目录里的** `config/sdkconfig.h` 与串口 `netcfg`，三处一致才算生效。
+35. **多连接并发的缺陷只有并发压测能暴露**：单次 curl 全 200，18 路并发才有 8 条被 RST（会话上限 12）。
+    网络层改动后必跑 `scripts/http_load_test.py`（会话/吞吐）与 `scripts/captive_portal_test.py`（探测路径/DNS）。
+    吞吐"忽快忽慢"先想 **Nagle + 延迟 ACK + 小于 MSS 的分块尾巴**（2KB 分块最坏 5KB/s），不是 WiFi 信号。
+36. **设备"失聪"（ping 不通、各流一起等重传、日志却毫无掉线）= WiFi 动态 RX 缓冲耗尽**。真机：`ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16`
+    （源项目的值）在 18 路 × 64KB 压测下每轮近百次收包因拿不到缓冲被驱动丢弃（丢的是 ACK/ARP/ICMP），
+    调到 IDF 默认 32 后计数恒为 0。→ ① 排查先压测后立刻 `wstat` 看类型 7 的 `fail_fc`；② `RX_BA_WIN`、动态 RX、静态 RX
+    必须同步放大（驱动检查：RX BA ≤ 动态 RX 且 ≤ 2×静态 RX；实测动态 RX 要 ≥ 2×RX BA）；③ **Kconfig 文档值只说明"应该"，
+    不证明"是它"**——我先按文档把 RX BA 调 16，照样崩，拿到计数器才找到真凶。`net_tuning.h` 已用断言锁死。
+37. **Windows 串口纪律**：① **仅打开 COM 口就会让芯片复位**（pyserial 打开即拉 DTR/RTS），"不复位读状态"做不到 ——
+    要读"压测后"内存就**复位 → 等设备 HTTP 可达 → 压测 → 在同一个保持打开的串口上发命令**；
+    ② 硬复位用 esptool 自带的 `esp_pylib.serial_reset.hard_reset(port, 0.2, 0.2)`，别用 `esptool run`
+    （芯片不在下载模式时它只返回 2，"碰巧复位"不可靠）；③ 开机 8~30 秒内 STA 首次关联总要失败一次再重连
+    （reason 2/204，改前固件即如此），**没等到 `/api/status` 200 就开压测全是假失败**；
+    ④ `powershell -File` 传数组参数会被粘成一个字符串 → `idf.py set-target,esp32s3` 失败且 CMake 已按 esp32 经典版配置
+    （要删 `test_apps/build`、`test_apps/sdkconfig` 并 `git checkout test_apps/dependencies.lock`）；
+    ⑤ 两个完整构建并行时 GCC 会偶发 `internal compiler error (RTL pass: ira)`，单独重跑即可，不是代码问题。
 
 
 ---
@@ -428,10 +458,13 @@ scripts/net_setup_prompt_test.mjs      配网提示模块单测 + 9 页接线断
 | 层级 | 命令 | 通过标准 |
 |---|---|---|
 | 编译 | `bash scripts/build.sh s3`（Linux/macOS）· `scripts\build s3 build`（Windows，见 §六）；S3-ETH 变体 `scripts\build s3-eth build` | `Project build complete` |
-| 片上单测 | `cd test_apps && idf.py -B build -p $PORT flash` + 读串口 | **全 PASS / 0 FAIL**，且**单次启动无重启** |
+| 片上单测 | `cd test_apps && idf.py -B build -p $PORT flash` + 读串口 | **全 PASS / 0 FAIL**，且**单次启动无重启**；当前基线 **354**（= 评审 45 的 345 + 9），数字不符必须停下核对 |
 | HTTP 验收 | `python3 scripts/api_verify.py <设备IP>` | 全通过（含负例：坏 JSON→400、路径穿越→302）；**默认不出纸** |
 | 前端冒烟 | `python3 scripts/web_smoke.py <设备IP>` | 6 页面无 JS 异常 + 画布交互全通过 |
 | 前端纯逻辑 | `node scripts/wifi_connect_test.mjs && node scripts/net_setup_prompt_test.mjs` | 两份全 PASS（不需设备/浏览器；含页面接线断言） |
+| 网络并发 | `python scripts/http_load_test.py <设备IP>` | 整页 18 路并发 **18/18** 无重置；单连接吞吐 ≥ 20KB/s；只发 GET |
+| 热点/DNS | `python scripts/captive_portal_test.py <设备IP>` | 探测路径全 302、DNS A→192.168.4.1 / AAAA 空答案、12 路并发 DNS 全应答 |
+| 网络配置 | 串口 `netcfg`（压测后 `wstat`） | 打印值 = AGENTS §1.7 网络负载配置；压测前后内部 RAM 不明显下降；`wstat` 类型 7 的 `fail_fc` 不增长 |
 | 真机打印 | 串口 `psample` | `整帧 N 字节（logo 已包含）` + `打印完成 (ok=1 fail=0)` |
 | 纸面 | **人眼确认** | 版式/字迹/二维码正确（自动化验证不到的只有这一项） |
 
@@ -464,7 +497,9 @@ scripts\build s3 merge-bin               # -> output\lucky-page-esp32s3-<ver>-<t
 scripts\build s3 reconfigure             # 新增测试文件后必须跑（铁律 21）
 #   build.cmd 以 -ExecutionPolicy Bypass 启动 build.ps1（仅本次进程，不改系统策略）；
 #   build.ps1 必须是带 BOM 的 UTF-8（PowerShell 5.1 否则按 GBK 解析中文注释报错）
-#   串口/烧录在 Windows 上**尚未真机验证**（本会话无设备）
+#   串口/烧录在 Windows 上**已真机验证**（2026-11-28，COM10）：scripts\build s3-eth appflash -p COM10 / flash -p COM10
+#   Windows 没有现成的"读串口/跑片上单测"脚本（run_tests.py、serial_cmd.py 是 macOS 的）——
+#   纪律见铁律 37；web_smoke.py 在 Windows 用 playwright + 系统 Edge（临时 venv，给 launch 注入 channel="msedge"）
 
 # 验收
 python3 scripts/api_verify.py 192.168.5.72 [--draw]
@@ -472,6 +507,8 @@ python3 scripts/web_smoke.py 192.168.5.72
 python3 test_apps/run_tests.py           # 片上单测（端口可用 LUCKY_PORT 覆盖）
 node scripts/wifi_connect_test.mjs       # wifi-connect.js 文案纯逻辑（不需设备）
 node scripts/net_setup_prompt_test.mjs   # 配网提示模块 + 9 页接线（不需设备）
+python scripts/http_load_test.py 192.168.5.236        # HTTP 并发压测（18 路 × 2 轮 + 单连接吞吐；只发 GET）
+python scripts/captive_portal_test.py 192.168.5.236   # 探测路径 302 + DNS 应答 + 并发 DNS
 
 # 素材生成
 python3 tools/gen_border.py              # 花纹边框（384×672）
@@ -489,6 +526,8 @@ preceipt ptime prizes gbtest
 wifi [scan|ascan|set <ssid> <pass>|off|disc|on|cancel|ap <名>|appass <密码>|ip ...|dhcp]   # set 连上才保存；cancel 取消/清除失败
 eth [dhcp|ip <ip> <mask> <gw>]   # 以太网状态/配置（仅 S3-ETH 板型；配错静态 IP 连 WiFi 热点改回）
 ethdbg                           # 读 W5500 VERSIONR/PHYCFGR 原始值 + SPI 脚 GPIO 配置（链路排查第一步）
+netcfg                           # 网络负载配置实际生效值 + 内部 RAM/PSRAM 余量 + httpd 栈余量（改 defaults 后以它为准）
+wstat                            # WiFi 驱动收发/缓冲统计（十六进制计数；设备"失聪"时看类型 7 动态 RX 的 fail_fc）
 btbtn        # 抽奖按钮自检（触发电平/去抖/限流/当前电平/统计）
 rstbtn       # 恢复按钮自检（长按阈值/当前电平/幽灵长按拒绝次数/可信性要求）
 httptest [GET|POST|PUT|DELETE] <path>   # 板内自测；断开后唯一通道
