@@ -9,7 +9,7 @@
 
 | 项 | 值 |
 |---|---|
-| 模块 OUT → ESP32 | **GPIO2**（lucky 板 N16R8，用户指定；非 strapping、无板载复用）|
+| 模块 OUT → ESP32 | 初版 **GPIO2**（用户指定）；2026-11-28 真机该脚有 24~38 kHz 边沿风暴，用户要求改接 → **现值 GPIO18**（试验中，见 §2）|
 | 极性 | **遮挡 = 低电平**（畅通 = 高）；常见 LM393/FC-51 类避障模块 |
 | 「间隔 ≥ 2 秒」的量法 | 上一个物体**完全离开光束** → 下一个物体**进入光束** ≥ 2 秒 |
 | 范围 | **仅串口**：`ir` 查看、`ir reset` 清零、`irsim` 注入模拟波形自检；不做持久化、不做网页 |
@@ -47,10 +47,17 @@
 ```
 编译期断言：电平 ∈ {0,1}；`min_block ≥ 0`；`min_block < gap_merge`；**`gap_merge < 2 s`**。
 
-引脚：`boards/esp32s3_lucky/config.h` `IR_OBSTACLE_GPIO = GPIO_NUM_2`；`boards/esp32s3_eth/config.h`
-取 **G48**（该板 G2 是打印机 RX；G48 是其排针空闲脚；**未真机验证**）。两板都：加入全部功能脚冲突护栏
+引脚：`boards/esp32s3_lucky/config.h` `IR_OBSTACLE_GPIO = GPIO_NUM_18`（初版 GPIO2；2026-11-28 真机该脚一开机就有
+24~38 kHz 边沿 → 用户要求**改接 GPIO18 试试**，改回只需改这一个宏）；`boards/esp32s3_eth/config.h`
+取 **G48**（该板 G2 是打印机 RX、G18 是 DMX RX；G48 是其排针空闲脚；**未真机验证**）。两板都：加入全部功能脚冲突护栏
 （`SPEAKER_PINS_OK / SD_PINS_OK / BOARD_PRINTER_PIN_OK / S3ETH_FUNC_PINS`）并从 `kBoardScanCandidates`
 移除（`pscan` 会对候选脚做 `gpio_reset_pin`，会打断本模块）。
+
+**GPIO18 为什么可用（与 DMX512 RX 共脚的依据）**：本固件 DMX512 是**纯发送** —— `uart_dmx_output.cc` 的
+`uart_set_pin()` 对 RX 传 `UART_PIN_NO_CHANGE`（从未分配）、从不读 RX，`DMX512_RX_PIN` 只出现在护栏宏里；
+DE=G4 初始化后恒为高，TTL485 收发器一直在发送态 → 其 RO 输出为高阻。因此护栏只禁止与 TX/DE 冲突。
+⚠ **电气前提**：仅当桌上真的接了 485 模块时才需考虑 —— 必须是 **DE/RE 短接**的手动换向模块（RO 才高阻）；
+"自动换向"模块接收器常开、RO 被推挽驱动，会与模块 OUT 对冲（现象：`ir` 恒"畅通"、遮挡不计数）。
 
 ## 3. 分层
 

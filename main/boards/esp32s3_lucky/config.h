@@ -58,8 +58,17 @@ static_assert(PRINTER_TX_PIN != PRINTER_RX_PIN, "打印机 TX/RX 不能同脚");
 // ===== 红外避障模块（物体经过计数，2026-11-28；用户指定接线）=====
 // LM393 比较器数字输出：检测到遮挡拉低（极性/最短遮挡/合并窗口见 board_common.h）。
 // 与上面的 IR_RECEIVER_GPIO（G3，遥控接收"预留"、从未实现）不是一回事，不要合并。
-// 选 G2：非 strapping（避开 G0/3/45/46）、无板上外设、无 USB/Flash/PSRAM 复用。
-#define IR_OBSTACLE_GPIO     GPIO_NUM_2
+//
+// 引脚变更史：
+//   2026-11-28 初版 GPIO2：真机一开机就有 24~38 kHz 边沿风暴（评审 46），原因在电气侧（悬浮/未供电/
+//     比较器振荡/邻脚串扰）。用户要求**改接 GPIO18 试试** → 现值 GPIO18。要改回只需改这一行。
+//   为什么 G18 可以用：本固件 DMX512 是**纯发送** —— uart_dmx_output.cc 的 uart_set_pin() 对 RX 传
+//     UART_PIN_NO_CHANGE（从未分配）、从不读 RX；DMX512_RX_PIN 只出现在护栏宏里。DE=G4 初始化后恒为高，
+//     TTL485 收发器一直在发送态 → 其 RO 输出为高阻，不会与模块 OUT 对冲。
+//   ⚠ 电气前提（仅当桌上真的接了 485 模块）：必须是 **DE/RE 短接** 的手动换向模块（RO 才高阻）。
+//     "自动换向"模块接收器常开、RO 被推挽驱动 → 与模块 OUT 对冲：现象是 `ir` 恒"畅通"、遮挡不计数。
+//   非 strapping、无 Flash/PSRAM 复用。
+#define IR_OBSTACLE_GPIO     GPIO_NUM_18
 // （冲突断言放在恢复按钮定义之后 —— 断言里要用到 RESET_BUTTON_GPIO）
 
 // ===== 恢复默认配置按钮（2026-10-10）=====
@@ -81,16 +90,16 @@ static_assert(RESET_BUTTON_GPIO != GPIO_NUM_19 && RESET_BUTTON_GPIO != GPIO_NUM_
 static_assert(RESET_BUTTON_GPIO != GPIO_NUM_43 && RESET_BUTTON_GPIO != GPIO_NUM_44,
               "恢复按钮禁止占用 G43/G44（板载 USB-UART 桥）");
 
-// 红外避障脚（G2）冲突护栏：喇叭/SD 的 xxx_PINS_OK 与 BOARD_PRINTER_PIN_OK 也都已把它列入
+// 红外避障脚冲突护栏：喇叭/SD 的 xxx_PINS_OK 与 BOARD_PRINTER_PIN_OK 也都已把它列入
 static_assert(IR_OBSTACLE_GPIO != IR_RECEIVER_GPIO && IR_OBSTACLE_GPIO != BUTTON_MODULE_GPIO &&
               IR_OBSTACLE_GPIO != RESET_BUTTON_GPIO,
               "红外避障脚不能与红外接收/抽奖按钮/恢复按钮同脚");
 static_assert(IR_OBSTACLE_GPIO != PRINTER_TX_PIN && IR_OBSTACLE_GPIO != PRINTER_RX_PIN &&
               IR_OBSTACLE_GPIO != PRINTER_FLOW_PIN,
               "红外避障脚不能与打印机三脚冲突");
-static_assert(IR_OBSTACLE_GPIO != DMX512_TX_PIN && IR_OBSTACLE_GPIO != DMX512_RX_PIN &&
-              IR_OBSTACLE_GPIO != DMX512_DE_PIN,
-              "红外避障脚不能与 DMX512（含 DE=G4）冲突");
+// DMX：TX/DE 绝不可共用；RX（G18）允许 —— 本固件 DMX 纯发送、RX 从未分配（见上方引脚变更史的电气前提）
+static_assert(IR_OBSTACLE_GPIO != DMX512_TX_PIN && IR_OBSTACLE_GPIO != DMX512_DE_PIN,
+              "红外避障脚不能与 DMX512 的 TX/DE 冲突");
 static_assert(IR_OBSTACLE_GPIO != GPIO_NUM_19 && IR_OBSTACLE_GPIO != GPIO_NUM_20 &&
               IR_OBSTACLE_GPIO != GPIO_NUM_43 && IR_OBSTACLE_GPIO != GPIO_NUM_44,
               "红外避障脚禁止占用 USB D± / 板载 USB-UART 桥");
