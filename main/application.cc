@@ -322,6 +322,7 @@ void Application::InitTofSensor() {
     params.confirm_frames = settings.tof_confirm();
     params.cooldown_ms = settings.tof_cool_ms();
     params.gap_merge_ms = settings.tof_gap_ms();
+    params.min_sig_x100 = settings.tof_sig_x100();
     params.trigger = settings.tof_trigger() != 0;
     tof_sensor_ = std::make_unique<TofSensor>();
     // 事件回调在 TOF 任务上下文（持驱动内部锁）→ 触发链路必须 Schedule 回主线程；

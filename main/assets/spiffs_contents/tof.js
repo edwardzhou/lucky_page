@@ -1,7 +1,7 @@
 /* tof.js — 红外测距（VL53L0X TOF）独立设置页（设计 specs/2026-12-02-tof-page.md）
    - 每 200 ms 轮询 GET /api/tof：实时距离（不论是否在窗口内）画成最近 30 s 曲线（环形缓冲 150 点）；没探测到物体 = 0
    - 触发检测：设备 status.count 递增 → ★ 图标高亮闪动 600 ms（连续触发重新计时），会话内触发次数 +1
-   - 参数：PUT /api/tof（near_mm / threshold_mm / confirm_frames / cooldown_ms / gap_merge_ms / trigger）；校验口径与固件 TofParamsCheck 一致；
+   - 参数：PUT /api/tof（near_mm / threshold_mm / confirm_frames / cooldown_ms / gap_merge_ms / min_sig_x100 / trigger）；校验口径与固件 TofParamsCheck 一致；
      输入框 dirty 期间轮询不覆盖（与 ir.js 同纪律） */
 (function(){
   'use strict';
@@ -25,7 +25,7 @@
   function draw(){
     if(!ctx)return;
     const c=colors(),d=S.data||{},near=num(d.near_mm),far=num(d.threshold_mm);
-    const yMax=Math.max(800,Math.round(far*1.2/100)*100);
+    const yMax=Math.max(Math.max(200,far*1.25),Math.round(far*1.2/100)*100);
     const x=i=>i/(CAP-1)*W,y=mm=>H-(mm/yMax)*H;
     ctx.clearRect(0,0,W,H);
     // 横向网格（每 200 mm 一条）
@@ -85,20 +85,21 @@
   }
   function scheduleDraw(){if(S.raf)return;S.raf=requestAnimationFrame(()=>{S.raf=0;draw()})}
   function fillParams(d){
-    $('near').value=String(num(d.near_mm));$('far').value=String(num(d.threshold_mm));$('confirm').value=String(num(d.confirm_frames));$('cool').value=String(num(d.cooldown_ms));$('gap').value=String(num(d.gap_merge_ms));$('trig').checked=!!d.trigger;
-    const defs=d.defaults||{},custom=num(d.near_mm)!==num(defs.near_mm)||num(d.threshold_mm)!==num(defs.threshold_mm)||num(d.confirm_frames)!==num(defs.confirm_frames)||num(d.cooldown_ms)!==num(defs.cooldown_ms)||num(d.gap_merge_ms)!==num(defs.gap_merge_ms)||!!d.trigger!==!!defs.trigger;
+    $('near').value=String(num(d.near_mm));$('far').value=String(num(d.threshold_mm));$('confirm').value=String(num(d.confirm_frames));$('cool').value=String(num(d.cooldown_ms));$('gap').value=String(num(d.gap_merge_ms));$('sig').value=(num(d.min_sig_x100)/100).toFixed(2);$('trig').checked=!!d.trigger;
+    const defs=d.defaults||{},custom=num(d.near_mm)!==num(defs.near_mm)||num(d.threshold_mm)!==num(defs.threshold_mm)||num(d.confirm_frames)!==num(defs.confirm_frames)||num(d.cooldown_ms)!==num(defs.cooldown_ms)||num(d.gap_merge_ms)!==num(defs.gap_merge_ms)||num(d.min_sig_x100)!==num(defs.min_sig_x100)||!!d.trigger!==!!defs.trigger;
     $('paramChip').textContent=custom?'已自定义':'出厂默认';$('paramChip').className='chip'+(custom?' warn':'');
   }
-  const inputs=()=>({near_mm:Math.round(num($('near').value)),threshold_mm:Math.round(num($('far').value)),confirm_frames:Math.round(num($('confirm').value)),cooldown_ms:Math.round(num($('cool').value)),gap_merge_ms:Math.round(num($('gap').value)),trigger:$('trig').checked});
+  const inputs=()=>({near_mm:Math.round(num($('near').value)),threshold_mm:Math.round(num($('far').value)),confirm_frames:Math.round(num($('confirm').value)),cooldown_ms:Math.round(num($('cool').value)),gap_merge_ms:Math.round(num($('gap').value)),min_sig_x100:Math.round(num($('sig').value)*100),trigger:$('trig').checked});
   // 与固件 TofParamsCheck 同口径（用响应里的 range）；返回错误文案（空串 = 合法）
   function validate(p){
-    const r=(S.data&&S.data.range)||{near_mm_min:0,near_mm_max:2000,threshold_mm_min:50,threshold_mm_max:2000,confirm_frames_min:1,confirm_frames_max:10,cooldown_ms_min:0,cooldown_ms_max:10000,gap_merge_ms_min:100,gap_merge_ms_max:10000};
+    const r=(S.data&&S.data.range)||{near_mm_min:0,near_mm_max:2000,threshold_mm_min:50,threshold_mm_max:2000,confirm_frames_min:1,confirm_frames_max:10,cooldown_ms_min:0,cooldown_ms_max:10000,gap_merge_ms_min:100,gap_merge_ms_max:10000,min_sig_x100_min:0,min_sig_x100_max:2000};
     if(!(p.near_mm>=r.near_mm_min&&p.near_mm<=r.near_mm_max))return '窗口内边界必须在 '+r.near_mm_min+' ~ '+r.near_mm_max+' 毫米之间';
     if(!(p.threshold_mm>=r.threshold_mm_min&&p.threshold_mm<=r.threshold_mm_max))return '窗口外边界必须在 '+r.threshold_mm_min+' ~ '+r.threshold_mm_max+' 毫米之间';
     if(p.near_mm>=p.threshold_mm)return '窗口内边界必须小于外边界';
     if(!(p.confirm_frames>=r.confirm_frames_min&&p.confirm_frames<=r.confirm_frames_max))return '连续确认帧数必须在 '+r.confirm_frames_min+' ~ '+r.confirm_frames_max+' 之间';
     if(!(p.cooldown_ms>=r.cooldown_ms_min&&p.cooldown_ms<=r.cooldown_ms_max))return '冷却时间必须在 '+r.cooldown_ms_min+' ~ '+r.cooldown_ms_max+' 毫秒之间';
     if(!(p.gap_merge_ms>=r.gap_merge_ms_min&&p.gap_merge_ms<=r.gap_merge_ms_max))return '合并窗口必须在 '+r.gap_merge_ms_min+' ~ '+r.gap_merge_ms_max+' 毫秒之间';
+    if(!(p.min_sig_x100>=r.min_sig_x100_min&&p.min_sig_x100<=r.min_sig_x100_max))return '回波门限必须在 '+(r.min_sig_x100_min/100).toFixed(2)+' ~ '+(r.min_sig_x100_max/100).toFixed(2)+' Mcps 之间（0 = 关闭）';
     return '';
   }
 
@@ -119,8 +120,8 @@
   // ---------- 接线 ----------
   $('saveBtn').onclick=()=>{const p=inputs(),err=validate(p);if(err){showMsg('paramMsg','err',err);return}save(p,'参数已保存并立即生效')};
   $('defaultsBtn').onclick=()=>{
-    const defs=(S.data&&S.data.defaults)||{near_mm:200,threshold_mm:500,confirm_frames:1,cooldown_ms:2000,gap_merge_ms:1000,trigger:false};
-    save({near_mm:num(defs.near_mm),threshold_mm:num(defs.threshold_mm),confirm_frames:num(defs.confirm_frames),cooldown_ms:num(defs.cooldown_ms),gap_merge_ms:num(defs.gap_merge_ms),trigger:!!defs.trigger},'已恢复出厂参数（触发关闭）');
+    const defs=(S.data&&S.data.defaults)||{near_mm:200,threshold_mm:500,confirm_frames:1,cooldown_ms:2000,gap_merge_ms:1000,min_sig_x100:100,trigger:false};
+    save({near_mm:num(defs.near_mm),threshold_mm:num(defs.threshold_mm),confirm_frames:num(defs.confirm_frames),cooldown_ms:num(defs.cooldown_ms),gap_merge_ms:num(defs.gap_merge_ms),min_sig_x100:num(defs.min_sig_x100)||0,trigger:!!defs.trigger},'已恢复出厂参数（触发关闭）');
   };
   $('resetBtn').onclick=async()=>{
     if(S.busy)return;
@@ -129,7 +130,7 @@
     catch(e){showMsg('pageMsg','err',e.message)}
   };
   $('refreshBtn').onclick=()=>load();
-  ['near','far','confirm','cool','gap','trig'].forEach(id=>$(id).addEventListener('input',()=>{S.dirty=true;hideMsg('paramMsg')}));
+  ['near','far','confirm','cool','gap','sig','trig'].forEach(id=>$(id).addEventListener('input',()=>{S.dirty=true;hideMsg('paramMsg')}));
   window.addEventListener('resize',resize);
   resize();
   const timer=setInterval(()=>{if(!document.hidden&&!S.busy)load()},POLL_MS);

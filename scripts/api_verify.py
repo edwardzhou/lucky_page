@@ -260,12 +260,21 @@ if tof0 is not None:
           tof0["range"]["gap_merge_ms_min"] <= tof0.get("gap_merge_ms", -1) <= tof0["range"]["gap_merge_ms_max"]
           and tof0.get("defaults", {}).get("gap_merge_ms") == 1000,
           f"gap_merge_ms={tof0.get('gap_merge_ms')} defaults={tof0.get('defaults', {}).get('gap_merge_ms')}")
+    # 2026-12-03：回波门限（芯片「有效」只表示 ≥0.1 Mcps，内部串扰会被标成有效 → 误计）
+    check("TOF 回波门限在范围内且出厂 1.00 Mcps",
+          tof0["range"]["min_sig_x100_min"] <= tof0.get("min_sig_x100", -1) <= tof0["range"]["min_sig_x100_max"]
+          and tof0.get("defaults", {}).get("min_sig_x100") == 100,
+          f"min_sig_x100={tof0.get('min_sig_x100')} defaults={tof0.get('defaults', {}).get('min_sig_x100')}")
+    check("TOF 出厂窗口已改为 5~10 cm（50~100 mm）",
+          tof0.get("defaults", {}).get("near_mm") == 50 and tof0.get("defaults", {}).get("threshold_mm") == 100,
+          f"defaults={tof0.get('defaults')}")
     check("TOF 无目标时 last_mm = 0（有目标时为实测距离）",
           (tof0["status"].get("last_valid") is False and tof0["status"].get("last_mm") == 0)
           or (tof0["status"].get("last_valid") is True and 0 < tof0["status"].get("last_mm", 0) <= 8000),
           f"last_valid={tof0['status'].get('last_valid')} last_mm={tof0['status'].get('last_mm')}")
 expect_status("PUT /api/tof 阈值越界(3000 > 2000) → 400", "PUT", "/api/tof", 400, json.dumps({"threshold_mm": 3000}))
 expect_status("PUT /api/tof 合并窗口越界(99 < 100) → 400", "PUT", "/api/tof", 400, json.dumps({"gap_merge_ms": 99}))
+expect_status("PUT /api/tof 回波门限越界(2001 > 2000) → 400", "PUT", "/api/tof", 400, json.dumps({"min_sig_x100": 2001}))
 expect_status("PUT /api/tof 内边界 ≥ 外边界 → 400", "PUT", "/api/tof", 400, json.dumps({"near_mm": tof0["threshold_mm"] if tof0 else 500}))
 expect_status("PUT /api/tof 确认帧=0 → 400", "PUT", "/api/tof", 400, json.dumps({"confirm_frames": 0}))
 expect_status("PUT /api/tof 非整数 → 400", "PUT", "/api/tof", 400, json.dumps({"cooldown_ms": 1.5}))

@@ -75,16 +75,22 @@ inline PrinterPins ResolvePrinterPins(int cfg_tx, int cfg_rx, int cfg_flow) {
 #define TOF_I2C_ADDR            0x29     // 出厂默认地址；不做多传感器改址
 #define TOF_TIMING_BUDGET_US    20000    // High-speed profile；也是 API 硬下限（vl53l0x_api_core.cpp cMinTimingBudget）
 #define TOF_MODEL_ID            0xEE     // 寄存器 0xC0 期望值
-#define TOF_NEAR_MM             200      // 窗口内边界（近）：≥ 此值才算在区内（现场要求 20 cm）
-#define TOF_THRESHOLD_MM        500      // 窗口外边界（远）：≤ 此值才算在区内（现场要求 50 cm）
+// 出厂窗口 5~10 cm（用户 2026-12-03 重新指定；此前 20~50 cm 时 Ø25 mm 瓶子回波只有 0.3~0.9 Mcps，
+// 与内部串扰噪声 0.1~0.29 重叠；5~10 cm 处瓶子回波 ≥ 12 Mcps，分得很开）
+#define TOF_NEAR_MM             50       // 窗口内边界（近）：≥ 此值才算在区内
+#define TOF_THRESHOLD_MM        100      // 窗口外边界（远）：≤ 此值才算在区内
 #define TOF_CONFIRM_FRAMES      2        // 出厂连续确认帧数（真实落体每次只 1~2 帧有效）
 #define TOF_COOLDOWN_MS         2000     // 出厂冷却
 // 空隙合并窗口（用户规则 2026-12-02）：距最后一个窗内帧 ≥ 1 s 才算物体离开；1 s 内断断续续看到 = 同一个物体，只计一次
 #define TOF_GAP_MERGE_MS        1000
+// 回波门限（单位 0.01 Mcps）：帧回波低于它 = "没看到"。芯片「有效」只表示回波 ≥ 0.1 Mcps，内部串扰
+// 0.10~0.29 会被标成有效并配随机距离（2026-12-03 真机：面前无物每分钟误计 1 次）。出厂 1.00 Mcps。
+#define TOF_MIN_SIG_X100        100
 #define TOF_TRIGGER_DEFAULT     0        // 出厂不触发抽奖（误触发 = 翻页 + 出票）
 // 有效量程窗口：VL53L0X 在**无目标/超量程**时返回 0 mm（状态位仍是 0=有效）或 8190/8191。
 // 若不按量程过滤，"0 mm < 窗口" 会被当成"物体一直在区内" → 每 N 帧抖动就确认一次假落体
 //（2026-12-02 真机：清空视场后 16 s 数出 49 次假落体）。无效帧按"畅通"喂给过滤器。
+// 判定统一走纯函数 TofFrameTrusted()（tof_fall_filter.h）；这里的宏与它的常量由 static_assert 锁死一致
 #define TOF_RANGE_MIN_VALID_MM  20
 #define TOF_RANGE_MAX_VALID_MM  8000
 
@@ -111,6 +117,7 @@ static_assert(TOF_NEAR_MM >= 0 && TOF_NEAR_MM < TOF_THRESHOLD_MM, "TOF 窗口内
 static_assert(TOF_CONFIRM_FRAMES >= 1 && TOF_CONFIRM_FRAMES <= 10, "TOF 出厂确认帧数须在 1～10");
 static_assert(TOF_COOLDOWN_MS >= 0 && TOF_COOLDOWN_MS <= 10000, "TOF 出厂冷却须在 0～10000 ms");
 static_assert(TOF_GAP_MERGE_MS >= 100 && TOF_GAP_MERGE_MS <= 10000, "TOF 出厂合并窗口须在 100～10000 ms");
+static_assert(TOF_MIN_SIG_X100 >= 0 && TOF_MIN_SIG_X100 <= 2000, "TOF 出厂回波门限须在 0～20.00 Mcps");
 static_assert(TOF_I2C_SDA_GPIO != TOF_I2C_SCL_GPIO && TOF_I2C_SDA_GPIO != TOF_INT_GPIO &&
                   TOF_I2C_SCL_GPIO != TOF_INT_GPIO && TOF_INT_GPIO >= 0,
               "TOF 的 SDA/SCL/INT 三脚不能互相同脚；INT 必须配置");

@@ -65,11 +65,12 @@ public:
 
     static constexpr const char* kLogTag = "TofFall";
     /// 出厂参数（board_common.h 宏；串口 tofsim 自检与网页「恢复默认」都用它）
-    /// ⚠ TofFallParams 的字段顺序是 threshold/confirm/cooldown/trigger/near/**gap_merge** —— 新字段必须显式给，
+    /// ⚠ TofFallParams 的字段顺序是 threshold/confirm/cooldown/trigger/near/gap_merge/**min_sig** —— 新字段必须显式给，
     ///   否则会落到结构体默认（2026-12-02 真机：GET /api/tof 的 defaults.near_mm 返回 0，
     ///   "恢复默认"把窗口变成 0~500 mm）。.cc 里有 static_assert 锁死它与板级宏一致。
     static constexpr TofFallParams kDefaults{TOF_THRESHOLD_MM, TOF_CONFIRM_FRAMES, TOF_COOLDOWN_MS,
-                                             TOF_TRIGGER_DEFAULT != 0, TOF_NEAR_MM, TOF_GAP_MERGE_MS};
+                                             TOF_TRIGGER_DEFAULT != 0, TOF_NEAR_MM, TOF_GAP_MERGE_MS,
+                                             TOF_MIN_SIG_X100};
 
     // ⚠ 构造/析构都只在头文件声明、在 .cc 定义：Impl 是不完整类型（pimpl），默认构造函数若在头文件 = default，
     //   实例化它的翻译单元要生成"成员构造失败时的清理路径"，会要求 Impl 完整（真机编译踩到）

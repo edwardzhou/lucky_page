@@ -38,6 +38,7 @@ struct TofFallParams {
     bool trigger = false;      ///< kFallStart 是否携带"触发抽奖"（出厂关）
     int near_mm = 0;           ///< **窗口内边界（近）**：mm ≥ 此值才算在区内（0 = 不设下限）。落在 [near, threshold] 才算命中
     int gap_merge_ms = 1000;   ///< [100, 10000]：**空隙合并窗口**：距最后一个窗内帧 ≥ 此值才算物体离开（出厂 1000）
+    int min_sig_x100 = 100;    ///< [0, 2000]：**回波门限**（单位 0.01 Mcps）：帧回波 < 此值 = "没看到"（出厂 100 = 1.00 Mcps；0 = 关闭）
 };
 
 // ---- 范围常量（接口/页面/单测共用）----
@@ -51,6 +52,11 @@ constexpr int kTofCooldownMinMs = 0;
 constexpr int kTofCooldownMaxMs = 10000;
 constexpr int kTofGapMergeMinMs = 100;
 constexpr int kTofGapMergeMaxMs = 10000;
+constexpr int kTofMinSigMinX100 = 0;       ///< 0 = 关闭门限（只看状态/量程）
+constexpr int kTofMinSigMaxX100 = 2000;    ///< 20.00 Mcps
+/// 有效量程窗口：VL53L0X 在**无目标/超量程**时返回 0 mm（状态位仍是 0）或 8190/8191，必须按量程过滤
+constexpr int kTofRangeMinValidMm = 20;
+constexpr int kTofRangeMaxValidMm = 8000;
 /// 开机守卫：期间 kFallStart 不带触发位（避免上电/初始化噪声触发抽奖）
 constexpr int64_t kTofBootGuardUs = 3000000;
 
@@ -61,6 +67,7 @@ enum class TofParamIssue {
     kCooldownRange,    ///< cooldown_ms 不在 [kTofCooldownMinMs, kTofCooldownMaxMs]
     kNearRange,        ///< near_mm 不在 [kTofNearMinMm, kTofNearMaxMm] 或 near >= threshold
     kGapRange,         ///< gap_merge_ms 不在 [kTofGapMergeMinMs, kTofGapMergeMaxMs]
+    kSigRange,         ///< min_sig_x100 不在 [kTofMinSigMinX100, kTofMinSigMaxX100]
 };
 /// 按顺序返回**首个**问题
 TofParamIssue TofParamsCheck(const TofFallParams& p);
@@ -68,6 +75,17 @@ TofParamIssue TofParamsCheck(const TofFallParams& p);
 const char* TofParamIssueText(TofParamIssue issue);
 /// 状态的中文说明（串口 `tof` 与 `GET /api/tof` 共用口径，不回空串）
 const char* TofFallStateName(TofFallState state);
+
+/// 一帧是否「可信 = 看到了物体」（**纯逻辑**，驱动 ReadFrame 与开机基线共用）：
+///   芯片状态 0 **且** 距离在量程窗口 **且** 回波 ≥ 门限（门限 0 = 关闭）。
+/// 为什么需要回波门限（2026-12-03 真机）：芯片的「有效」只表示回波 ≥ 0.1 Mcps，模块内部串扰
+/// （0.10~0.29 Mcps）会被标成有效并配一个随机距离（20~160 mm），偶尔落进窗口就误计一次；
+/// 而真实目标在 5~10 cm 回波 ≥ 12 Mcps，1.00 Mcps 的门限把两者分得很开。
+/// @param range_status  RangeStatus（0 有效）
+/// @param mm            RangeMilliMeter 原始值
+/// @param sig_x100      SignalRateRtn（单位 0.01 Mcps）
+/// @param min_sig_x100  回波门限（单位 0.01 Mcps；0 = 关闭）
+bool TofFrameTrusted(int range_status, int mm, int sig_x100, int min_sig_x100);
 
 struct TofFallEvent {
     enum class Kind {

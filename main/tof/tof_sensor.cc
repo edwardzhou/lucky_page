@@ -23,6 +23,10 @@ static_assert(TofSensor::kDefaults.cooldown_ms == TOF_COOLDOWN_MS, "TOF 出厂�
 static_assert(TofSensor::kDefaults.trigger == (TOF_TRIGGER_DEFAULT != 0),
               "TOF 出厂触发开关必须等于 TOF_TRIGGER_DEFAULT");
 static_assert(TofSensor::kDefaults.gap_merge_ms == TOF_GAP_MERGE_MS, "TofSensor::kDefaults.gap_merge_ms 必须等于 TOF_GAP_MERGE_MS（第 6 个字段）");
+static_assert(TofSensor::kDefaults.min_sig_x100 == TOF_MIN_SIG_X100, "TofSensor::kDefaults.min_sig_x100 必须等于 TOF_MIN_SIG_X100（第 7 个字段）");
+// 板级量程宏与纯函数 TofFrameTrusted 的常量必须是同一组数（判定统一走纯函数）
+static_assert(TOF_RANGE_MIN_VALID_MM == kTofRangeMinValidMm && TOF_RANGE_MAX_VALID_MM == kTofRangeMaxValidMm,
+              "TOF_RANGE_MIN/MAX_VALID_MM 必须与 tof_fall_filter.h 的 kTofRangeMin/MaxValidMm 一致");
 
 namespace {
 
@@ -268,8 +272,9 @@ bool TofSensor::Start(const TofFallParams& params) {
         if (s2 == VL53L0X_ERROR_NONE) s2 = VL53L0X_ClearInterruptMask(dev, 0);
         if (s2 == VL53L0X_ERROR_NONE) {
             const int mm0 = static_cast<int>(d.RangeMilliMeter);
-            // 与 ReadFrame 同一口径：无目标（0 mm / 超量程）不算"在区内"
-            const bool valid0 = d.RangeStatus == 0 && mm0 >= TOF_RANGE_MIN_VALID_MM && mm0 <= TOF_RANGE_MAX_VALID_MM;
+            // 与 ReadFrame 同一口径：状态 0 + 量程内 + 回波 ≥ 门限才算"看到"（纯函数 TofFrameTrusted）
+            const int sig0_x100 = static_cast<int>(static_cast<int64_t>(d.SignalRateRtnMegaCps) * 100 / 65536);
+            const bool valid0 = TofFrameTrusted(d.RangeStatus, mm0, sig0_x100, p.min_sig_x100);
             below0 = valid0 && mm0 >= p.near_mm && mm0 <= p.threshold_mm;
             Lock();
             last_mm_ = valid0 ? mm0 : 0;   // 对外：无目标 = 0（用户要求）
@@ -510,10 +515,18 @@ void TofSensor::ReadFrame(int64_t t_us) {
     }
     i2c_fail_streak_.store(0);
     ok = true;
-    // 有效帧 = 状态 0 **且**距离落在量程窗口内：无目标时芯片返回 0 mm（状态仍 0）或 8190/8191，
-    // 必须当"畅通"否则 0 mm 会被判成"一直在阈值内" → 假落体（真机 16 s 数出 49 次）
+    // 一帧是否「看到了物体」= 状态 0 + 距离在量程窗口内 + 回波 ≥ 门限（纯函数 TofFrameTrusted）：
+    //  - 无目标时芯片返回 0 mm（状态仍 0）或 8190/8191，必须当"畅通"（真机 16 s 数出 49 次假落体）；
+    //  - 芯片「有效」只表示回波 ≥ 0.1 Mcps，内部串扰 0.10~0.29 会被标成有效并配随机距离
+    //    （2026-12-03 真机：面前无物每分钟误计 1 次）→ 回波门限把它挡掉。
     const int mm = static_cast<int>(data.RangeMilliMeter);
-    const bool valid = data.RangeStatus == 0 && mm >= TOF_RANGE_MIN_VALID_MM && mm <= TOF_RANGE_MAX_VALID_MM;
+    const int sig_x100 = static_cast<int>(static_cast<int64_t>(data.SignalRateRtnMegaCps) * 100 / 65536);
+    int min_sig_x100 = kDefaults.min_sig_x100;
+    if (Lock()) {
+        min_sig_x100 = params_.min_sig_x100;
+        Unlock();
+    }
+    const bool valid = TofFrameTrusted(data.RangeStatus, mm, sig_x100, min_sig_x100);
     if (Lock()) {
         // 对外报出：有效 = 实测距离；无效（无目标/超量程，芯片回 0/8190/8191）= 0（用户要求"没探测到就为零"）。
         // 过滤器仍拿原始 mm + valid 自己判窗，不受影响。
@@ -640,8 +653,9 @@ bool TofSensor::ApplyParams(const TofFallParams& p) {
     }
     Unlock();
     if (ok) {
-        ESP_LOGI(TAG, "TOF 参数：窗口 %d~%d mm，连续 %d 帧，冷却 %d ms，合并窗口 %d ms，触发=%s", p.near_mm,
-                 p.threshold_mm, p.confirm_frames, p.cooldown_ms, p.gap_merge_ms, p.trigger ? "开" : "关");
+        ESP_LOGI(TAG, "TOF 参数：窗口 %d~%d mm，连续 %d 帧，冷却 %d ms，合并窗口 %d ms，回波门限 %d.%02d Mcps，触发=%s",
+                 p.near_mm, p.threshold_mm, p.confirm_frames, p.cooldown_ms, p.gap_merge_ms, p.min_sig_x100 / 100,
+                 p.min_sig_x100 % 100, p.trigger ? "开" : "关");
     } else {
         ESP_LOGW(TAG, "TOF 阈值写入失败（I2C 失败累计 %u），参数未改", tof_i2c::Errors());
     }

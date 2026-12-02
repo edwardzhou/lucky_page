@@ -272,7 +272,7 @@ TEST(TofFallFilter, ParamsCheck) {
     EXPECT_EQ(static_cast<int>(TofParamIssue::kCooldownRange), static_cast<int>(TofParamsCheck(P(250, 2, 10001))));
     EXPECT_EQ(static_cast<int>(TofParamIssue::kThresholdRange),
               static_cast<int>(TofParamsCheck(P(49, 0, -1))));  // 按顺序返回首个问题
-    for (int i = 0; i <= 4; ++i) {
+    for (int i = 0; i <= 5; ++i) {
         const char* t = TofParamIssueText(static_cast<TofParamIssue>(i));
         EXPECT_TRUE(t != nullptr);
         EXPECT_TRUE(std::string(t).size() > 0);
@@ -533,4 +533,50 @@ TEST(TofFallFilter, ParamsCheckGapRange) {
     EXPECT_TRUE(std::string(TofParamIssueText(TofParamIssue::kGapRange)).size() > 0);
     // 出厂默认对象必须带 gap=1000（防再次漏初始化字段）
     EXPECT_EQ(1000, TofFallParams{}.gap_merge_ms);
+}
+
+// ============================================================================
+// 回波门限（2026-12-03）：芯片的「有效」只表示回波 ≥ 0.1 Mcps，内部串扰（0.1~0.3）会被标成
+// 有效并配随机距离 → 真机面前无物每分钟误计 1 次。帧必须再过一道 sig ≥ min_sig_x100。
+// ============================================================================
+
+// ---- 22. TofFrameTrusted：状态 / 量程 / 回波 三条都要满足 ----
+TEST(TofFallFilter, FrameTrustedRequiresStatusRangeAndSignal) {
+    // 状态非 0（SIG_FAIL 等）→ 不可信，哪怕 sig 很高
+    EXPECT_FALSE(TofFrameTrusted(1, 300, 2000, 100));
+    EXPECT_FALSE(TofFrameTrusted(4, 300, 2000, 100));
+    EXPECT_TRUE(TofFrameTrusted(0, 300, 2000, 100));
+    // 量程：20 mm 以下（含无目标的 0）与 8000 以上（8190/8191）→ 不可信
+    EXPECT_FALSE(TofFrameTrusted(0, 0, 2000, 100));
+    EXPECT_FALSE(TofFrameTrusted(0, 19, 2000, 100));
+    EXPECT_TRUE(TofFrameTrusted(0, 20, 2000, 100));
+    EXPECT_TRUE(TofFrameTrusted(0, 8000, 2000, 100));
+    EXPECT_FALSE(TofFrameTrusted(0, 8001, 2000, 100));
+    EXPECT_FALSE(TofFrameTrusted(0, 8191, 2000, 100));
+}
+
+// ---- 23. 回波门限边界：等于门限算可信；差 1 不算；门限 0 = 关闭（只看状态/量程） ----
+TEST(TofFallFilter, FrameTrustedSignalThreshold) {
+    EXPECT_TRUE(TofFrameTrusted(0, 300, 100, 100));    // 等于门限
+    EXPECT_FALSE(TofFrameTrusted(0, 300, 99, 100));    // 差 1
+    EXPECT_FALSE(TofFrameTrusted(0, 300, 29, 100));    // 真机噪声上限 0.29 Mcps
+    EXPECT_TRUE(TofFrameTrusted(0, 300, 1300, 100));   // 真机瓶子 @5~10 cm ≈ 13 Mcps
+    EXPECT_TRUE(TofFrameTrusted(0, 300, 0, 0));        // 门限关闭：sig=0 也算（只看状态/量程）
+    EXPECT_FALSE(TofFrameTrusted(0, 8191, 5000, 0));   // 门限关闭也不能把超量程放过
+}
+
+// ---- 24. min_sig_x100 范围 0 ~ 2000（0.00 ~ 20.00 Mcps）；出厂 100 合法 ----
+TEST(TofFallFilter, ParamsCheckSignalRange) {
+    TofFallParams p = P();
+    p.min_sig_x100 = -1;
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kSigRange), static_cast<int>(TofParamsCheck(p)));
+    p.min_sig_x100 = 2001;
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kSigRange), static_cast<int>(TofParamsCheck(p)));
+    p.min_sig_x100 = 0;
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kOk), static_cast<int>(TofParamsCheck(p)));
+    p.min_sig_x100 = 2000;
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kOk), static_cast<int>(TofParamsCheck(p)));
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kOk), static_cast<int>(TofParamsCheck(TofFallParams{})));
+    EXPECT_EQ(100, TofFallParams{}.min_sig_x100);
+    EXPECT_TRUE(std::string(TofParamIssueText(TofParamIssue::kSigRange)).size() > 0);
 }

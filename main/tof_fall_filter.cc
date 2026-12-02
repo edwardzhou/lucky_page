@@ -12,6 +12,8 @@ TofParamIssue TofParamsCheck(const TofFallParams& p) {
         return TofParamIssue::kCooldownRange;
     if (p.gap_merge_ms < kTofGapMergeMinMs || p.gap_merge_ms > kTofGapMergeMaxMs)
         return TofParamIssue::kGapRange;
+    if (p.min_sig_x100 < kTofMinSigMinX100 || p.min_sig_x100 > kTofMinSigMaxX100)
+        return TofParamIssue::kSigRange;
     return TofParamIssue::kOk;
 }
 
@@ -29,8 +31,17 @@ const char* TofParamIssueText(TofParamIssue issue) {
             return "冷却时间须在 0～10000 ms";
         case TofParamIssue::kGapRange:
             return "合并窗口须在 100～10000 ms";
+        case TofParamIssue::kSigRange:
+            return "回波门限须在 0～20.00 Mcps";
     }
     return "未知问题";
+}
+
+bool TofFrameTrusted(int range_status, int mm, int sig_x100, int min_sig_x100) {
+    if (range_status != 0) return false;
+    if (mm < kTofRangeMinValidMm || mm > kTofRangeMaxValidMm) return false;
+    if (min_sig_x100 > 0 && sig_x100 < min_sig_x100) return false;
+    return true;
 }
 
 const char* TofFallStateName(TofFallState state) {

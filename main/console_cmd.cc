@@ -971,13 +971,14 @@ static void CmdTofSet(const char* arg) {
         printf("TOF 未就绪\n");
         return;
     }
-    int near = 0, far = 0, frames = 0, cool = 0, trig = -1, gap = -1;
-    const int n = sscanf(arg, "%d %d %d %d %d %d", &near, &far, &frames, &cool, &trig, &gap);
+    int near = 0, far = 0, frames = 0, cool = 0, trig = -1, gap = -1, sig = -1;
+    const int n = sscanf(arg, "%d %d %d %d %d %d %d", &near, &far, &frames, &cool, &trig, &gap, &sig);
     if (n < 4) {
         const TofFallParams pu = tof->Params();
-        printf("用法: tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] [合并窗口ms]\n");
-        printf("  当前 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 触发=%d / 合并窗口 %d ms\n", pu.near_mm,
-               pu.threshold_mm, pu.confirm_frames, pu.cooldown_ms, pu.trigger ? 1 : 0, pu.gap_merge_ms);
+        printf("用法: tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] [合并窗口ms] [回波门限x100]\n");
+        printf("  当前 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 触发=%d / 合并窗口 %d ms / 回波门限 %d.%02d Mcps\n",
+               pu.near_mm, pu.threshold_mm, pu.confirm_frames, pu.cooldown_ms, pu.trigger ? 1 : 0, pu.gap_merge_ms,
+               pu.min_sig_x100 / 100, pu.min_sig_x100 % 100);
         return;
     }
     auto& s = Settings::GetInstance();
@@ -988,8 +989,9 @@ static void CmdTofSet(const char* arg) {
     p.cooldown_ms = cool;
     if (trig >= 0) p.trigger = trig != 0;
     if (gap >= 0) p.gap_merge_ms = gap;
+    if (sig >= 0) p.min_sig_x100 = sig;
     if (!tof->ApplyParams(p)) {
-        printf("参数非法（窗口须 0≤内<外≤2000 mm、帧数 1~10、冷却 0~10000 ms、合并窗口 100~10000 ms）\n");
+        printf("参数非法（窗口须 0≤内<外≤2000 mm、帧数 1~10、冷却 0~10000 ms、合并窗口 100~10000 ms、回波门限 0~2000）\n");
         return;
     }
     s.set_tof_near_mm(p.near_mm);
@@ -997,10 +999,12 @@ static void CmdTofSet(const char* arg) {
     s.set_tof_confirm(p.confirm_frames);
     s.set_tof_cool_ms(p.cooldown_ms);
     s.set_tof_gap_ms(p.gap_merge_ms);
+    s.set_tof_sig_x100(p.min_sig_x100);
     s.set_tof_trigger(p.trigger ? 1 : 0);
     s.SaveSync();
-    printf("已应用并保存: 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 合并窗口 %d ms / 触发=%s\n", p.near_mm, p.threshold_mm,
-           p.confirm_frames, p.cooldown_ms, p.gap_merge_ms, p.trigger ? "开" : "关");
+    printf("已应用并保存: 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 合并窗口 %d ms / 回波门限 %d.%02d Mcps / 触发=%s\n",
+           p.near_mm, p.threshold_mm, p.confirm_frames, p.cooldown_ms, p.gap_merge_ms, p.min_sig_x100 / 100,
+           p.min_sig_x100 % 100, p.trigger ? "开" : "关");
 }
 
 // tof —— VL53L0X 落体检测：状态 / tof stream on|off（真机标定）/ tof reset / tof trigger on|off
@@ -1091,13 +1095,16 @@ static void CmdTof(const char* arg) {
            st.stream ? "  【流式模式：每帧打日志，触发关闭】" : "");
     const bool custom = st.params.near_mm != TOF_NEAR_MM || st.params.threshold_mm != TOF_THRESHOLD_MM ||
                         st.params.confirm_frames != TOF_CONFIRM_FRAMES ||
-                        st.params.cooldown_ms != TOF_COOLDOWN_MS || st.params.gap_merge_ms != TOF_GAP_MERGE_MS;
-    printf("  参数: 窗口 %d~%d mm%s  连续 %d 帧  冷却 %d ms  合并窗口 %d ms  触发=%s\n", st.params.near_mm,
-           st.params.threshold_mm, custom ? "（已自定义）" : "", st.params.confirm_frames, st.params.cooldown_ms,
-           st.params.gap_merge_ms, st.params.trigger ? "开" : "关");
+                        st.params.cooldown_ms != TOF_COOLDOWN_MS || st.params.gap_merge_ms != TOF_GAP_MERGE_MS ||
+                        st.params.min_sig_x100 != TOF_MIN_SIG_X100;
+    printf("  参数: 窗口 %d~%d mm%s  连续 %d 帧  冷却 %d ms  合并窗口 %d ms  回波门限 %d.%02d Mcps  触发=%s\n",
+           st.params.near_mm, st.params.threshold_mm, custom ? "（已自定义）" : "", st.params.confirm_frames,
+           st.params.cooldown_ms, st.params.gap_merge_ms, st.params.min_sig_x100 / 100, st.params.min_sig_x100 % 100,
+           st.params.trigger ? "开" : "关");
     if (custom) {
-        printf("        出厂 %d~%d mm / %d 帧 / %d ms / 合并 %d ms；网页「红外测距」页或 tof set 可改\n", TOF_NEAR_MM,
-               TOF_THRESHOLD_MM, TOF_CONFIRM_FRAMES, TOF_COOLDOWN_MS, TOF_GAP_MERGE_MS);
+        printf("        出厂 %d~%d mm / %d 帧 / %d ms / 合并 %d ms / 门限 %d.%02d；网页「红外测距」页或 tof set 可改\n",
+               TOF_NEAR_MM, TOF_THRESHOLD_MM, TOF_CONFIRM_FRAMES, TOF_COOLDOWN_MS, TOF_GAP_MERGE_MS,
+               TOF_MIN_SIG_X100 / 100, TOF_MIN_SIG_X100 % 100);
     }
     printf("  状态=%s  计数=%lld  已结束=%lld  待确认帧=%d  本次下落帧=%lld  毛刺=%lld  冷却抑制=%lld  帧总数=%lld  中断=%lld\n",
            TofFallStateName(p.state), (long long)p.count, (long long)p.passes_ended, p.confirm_seen,

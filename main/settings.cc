@@ -13,8 +13,9 @@
 // 红外计数参数的出厂默认只认 board_common.h 一处：字段表/成员初值若与它漂移，这里编译不过
 static_assert(IR_MIN_BLOCK_US == 1000 && IR_GAP_MERGE_US == 1000000,
               "Settings 里红外参数默认值须与 board_common.h 的 IR_MIN_BLOCK_US / IR_GAP_MERGE_US 一致");
-static_assert(TOF_THRESHOLD_MM == 500 && TOF_NEAR_MM == 200 && TOF_CONFIRM_FRAMES == 2 &&
-                  TOF_COOLDOWN_MS == 2000 && TOF_TRIGGER_DEFAULT == 0 && TOF_GAP_MERGE_MS == 1000,
+static_assert(TOF_THRESHOLD_MM == 100 && TOF_NEAR_MM == 50 && TOF_CONFIRM_FRAMES == 2 &&
+                  TOF_COOLDOWN_MS == 2000 && TOF_TRIGGER_DEFAULT == 0 && TOF_GAP_MERGE_MS == 1000 &&
+                  TOF_MIN_SIG_X100 == 100,
               "Settings 里 TOF 参数默认值须与 board_common.h 的 TOF_* 宏一致");
 
 Settings& Settings::GetInstance() {
@@ -88,6 +89,7 @@ static const std::vector<IntField>& IntFields() {
         {"tof_confirm",     &Settings::tof_confirm_,        2},        // TOF 连续确认帧数
         {"tof_cool_ms",     &Settings::tof_cool_ms_,        2000},     // TOF 冷却 ms
         {"tof_gap_ms",      &Settings::tof_gap_ms_,         1000},     // TOF 空隙合并窗口 ms（1 s 内再看到 = 同一物体）
+        {"tof_sig_x100",    &Settings::tof_sig_x100_,       100},      // TOF 回波门限 ×0.01 Mcps（低于 = 没看到）
         {"tof_trig",        &Settings::tof_trigger_,        0},        // TOF 触发抽奖 0关/1开（出厂关）
         {"printer_pforce",  &Settings::printer_pres_force_, 0},        // 打印机在位强制 0自动/1强制开/2强制关
     };
