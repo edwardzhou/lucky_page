@@ -133,6 +133,22 @@ public:
     void set_ir_min_block_us(int v) { ir_min_block_us_ = v; }
     int ir_gap_merge_us() const { return ir_gap_merge_us_; }
     void set_ir_gap_merge_us(int v) { ir_gap_merge_us_ = v; }
+    // TOF 落体检测参数（2026-12-02，设计 specs/2026-12-02-vl53l0x-tof.md §11）。运行期由 TofSensor 读取并过
+    // TofParamsCheck；范围校验在写入侧（HTTP/串口）。不属于网络配置：恢复默认不碰。tof_trigger 出厂 0（安全）。
+    int tof_thr_mm() const { return tof_thr_mm_; }
+    void set_tof_thr_mm(int v) { tof_thr_mm_ = v; }
+    int tof_near_mm() const { return tof_near_mm_; }   ///< 窗口内边界（近，mm）；0 = 不设下限
+    void set_tof_near_mm(int v) { tof_near_mm_ = v; }
+    int tof_confirm() const { return tof_confirm_; }
+    void set_tof_confirm(int v) { tof_confirm_ = v; }
+    int tof_cool_ms() const { return tof_cool_ms_; }
+    void set_tof_cool_ms(int v) { tof_cool_ms_ = v; }
+    int tof_trigger() const { return tof_trigger_; }
+    void set_tof_trigger(int v) { tof_trigger_ = v; }
+    // 打印机在位强制态（2026-12-02）：0=自动探测 / 1=强制在线（不支持状态查询的机型）/ 2=强制禁用。
+    // 由串口 penable 持久化；不属于网络配置（恢复默认不碰）
+    int printer_pres_force() const { return printer_pres_force_; }
+    void set_printer_pres_force(int v) { printer_pres_force_ = v; }
     const std::string& receipt_tmpl() const { return receipt_tmpl_; }
     void set_receipt_tmpl(const std::string& v) { receipt_tmpl_ = v; }
     const std::string& tmpl_canvas() const { return tmpl_canvas_; }
@@ -246,6 +262,14 @@ private:
     //      （settings.cc 有 static_assert 锁死；这里不 include 板级头，保持 Settings 与硬件无关）----
     int ir_min_block_us_ = 1000;
     int ir_gap_merge_us_ = 1000000;
+    // ---- TOF 落体检测参数；默认值须与 board_common.h 的 TOF_THRESHOLD_MM / TOF_CONFIRM_FRAMES / TOF_COOLDOWN_MS /
+    //      TOF_TRIGGER_DEFAULT 一致（settings.cc 有 static_assert 锁死）----
+    int tof_thr_mm_ = 500;        // 窗口外边界（远）
+    int tof_near_mm_ = 200;       // 窗口内边界（近）
+    int tof_confirm_ = 2;
+    int tof_cool_ms_ = 2000;
+    int tof_trigger_ = 0;
+    int printer_pres_force_ = 0;   // 打印机在位强制态 0/1/2（penable 持久化）
 
     // ---- 字符串字段 ----
     std::string prize_pool_;            // JSON（设计 §7.2）

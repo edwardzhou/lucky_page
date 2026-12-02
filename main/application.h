@@ -15,6 +15,7 @@
 #include "reset_gesture.h"
 #include "dmx512/dmx512_service.h"
 #include "ir/ir_sensor.h"
+#include "tof/tof_sensor.h"
 #include "lottery/lottery_controller.h"
 #include "lottery/prize_pool.h"
 #include "lottery/time_source.h"
@@ -54,6 +55,10 @@ public:
     IrSensor* ir_sensor() { return ir_sensor_.get(); }
     const IrSensor* ir_sensor() const { return ir_sensor_.get(); }
 
+    /// VL53L0X TOF 落体检测（2026-12-02）。可能为空（Start 之前/失败降级）—— 调用方必须判空
+    TofSensor* tof_sensor() { return tof_sensor_.get(); }
+    const TofSensor* tof_sensor() const { return tof_sensor_.get(); }
+
     void Start();
 
     /// 跨线程调度到主线程（线程安全）
@@ -61,7 +66,13 @@ public:
 
     LotteryController& controller() { return *controller_; }
     PrizePool& pool() { return *pool_; }
-    PrinterService& printer() { return *printer_service_; }
+    /// 打印机服务。本板可能**不启用打印**（PRINTER_TX_PIN=-1）→ 懒创建一个未初始化的实例：
+    /// 它没有 UART/任务，Enqueue 直接失败、IsReady()=false、printing_enabled()=false，
+    /// 但所有调用方（web/console）都安全（2026-12-02 真机：printer_service_ 为空时 web 状态接口 LoadProhibited 重启）
+    PrinterService& printer() {
+        if (!printer_service_) printer_service_ = std::make_unique<PrinterService>();
+        return *printer_service_;
+    }
     Dmx512Service& dmx() { return *dmx_service_; }
 
     /// 打印一张测试票（串口命令 / Web / 按钮长按共用）
@@ -87,6 +98,7 @@ private:
     void InitPrinter();
     void InitButton();
     void InitIrSensor();         // 红外避障物体经过计数（失败只降级）
+    void InitTofSensor();        // VL53L0X 落体检测（失败只降级；kFallStart.want_trigger → 主线程 draw_gate_ → Trigger）
     void MainLoop();
 
     std::unique_ptr<MotionEngine> engine_;
@@ -98,6 +110,10 @@ private:
     std::unique_ptr<Button> reset_button_;   // GPIO5 长按 5 秒 → 复位网络配置
     // 红外避障模块（GPIO2，遮挡=低）：每个经过的物体计数 +1；判定逻辑在纯逻辑 IrPassCounter
     std::unique_ptr<IrSensor> ir_sensor_;
+    // VL53L0X TOF 落体检测（2026-12-02）：传感器硬件阈值中断 → 任务 → TofFallFilter；事件回调里 want_trigger → 抽奖
+    std::unique_ptr<TofSensor> tof_sensor_;
+    TofFallParams tof_params_{};          ///< Start() 参数（后台重试也要用）
+    static void TofRetryEntry(void* arg);  ///< 模块上电慢：每 1 s 重试 Start()，最多 20 次（不阻塞开机）
     // 按钮触发闸门：软件去抖 + 限流（抽奖与打自检页各一个，互不饿死）
     ButtonGate draw_gate_{BUTTON_MODULE_DEBOUNCE_MS, BUTTON_MODULE_COOLDOWN_MS};
     ButtonGate testpage_gate_{BUTTON_MODULE_DEBOUNCE_MS, BUTTON_MODULE_COOLDOWN_MS};

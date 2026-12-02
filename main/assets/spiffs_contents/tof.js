@@ -1,0 +1,132 @@
+/* tof.js — 红外测距（VL53L0X TOF）独立设置页（设计 specs/2026-12-02-tof-page.md）
+   - 每 200 ms 轮询 GET /api/tof：实时距离（不论是否在窗口内）画成最近 30 s 曲线（环形缓冲 150 点）
+   - 触发检测：设备 status.count 递增 → ★ 图标高亮闪动 600 ms（连续触发重新计时），会话内触发次数 +1
+   - 参数：PUT /api/tof（near_mm / threshold_mm / confirm_frames / cooldown_ms / trigger）；校验口径与固件 TofParamsCheck 一致；
+     输入框 dirty 期间轮询不覆盖（与 ir.js 同纪律） */
+(function(){
+  'use strict';
+  const L=window.Lucky,$=id=>document.getElementById(id);
+  const S={data:null,dirty:false,busy:false,failShown:false,lastCount:-1,hits:0,hitTimer:0,raf:0};
+  const num=v=>Number(v)||0;
+  const POLL_MS=200,CAP=150;              // 30 s × 5 点/秒
+  const buf=new Array(CAP).fill(null);    // {mm,valid,below} | null
+  const NO_TARGET_MAX=20;                 // < 20 mm 视为无目标（芯片下限，与固件 TOF_RANGE_MIN_VALID_MM 一致）
+
+  // ---------- 曲线 ----------
+  const cv=$('chart');let ctx=null,dpr=1,W=0,H=0;
+  function resize(){
+    if(!cv)return;
+    dpr=Math.min(window.devicePixelRatio||1,2);
+    const r=cv.getBoundingClientRect();W=Math.max(10,Math.round(r.width));H=Math.max(10,Math.round(r.height));
+    cv.width=W*dpr;cv.height=H*dpr;ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);draw();
+  }
+  const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim()||'#19465a';
+  function colors(){return{brand:css('--brand')||'#194658',ok:css('--ok')||'#2e8b57',dim:css('--tx-dim')||'#8a9490',grid:'rgba(0,0,0,.08)'}}
+  function draw(){
+    if(!ctx)return;
+    const c=colors(),d=S.data||{},near=num(d.near_mm),far=num(d.threshold_mm);
+    const yMax=Math.max(800,Math.round(far*1.2/100)*100);
+    const x=i=>i/(CAP-1)*W,y=mm=>H-(mm/yMax)*H;
+    ctx.clearRect(0,0,W,H);
+    // 横向网格（每 200 mm 一条）
+    ctx.strokeStyle=c.grid;ctx.lineWidth=1;ctx.font='10px system-ui,sans-serif';ctx.fillStyle=c.dim;ctx.textAlign='left';
+    for(let v=0;v<=yMax;v+=200){ctx.beginPath();ctx.moveTo(0,y(v)+.5);ctx.lineTo(W,y(v)+.5);ctx.stroke();ctx.fillText(v+' mm',4,y(v)-3)}
+    // 窗口带
+    if(far>near){ctx.fillStyle='rgba(25,70,56,.12)';ctx.fillRect(0,y(far),W,y(near)-y(far));ctx.strokeStyle=c.ok;ctx.setLineDash([4,4]);ctx.lineWidth=1.5;
+      ctx.beginPath();ctx.moveTo(0,y(near));ctx.lineTo(W,y(near));ctx.moveTo(0,y(far));ctx.lineTo(W,y(far));ctx.stroke();ctx.setLineDash([])}
+    // 折线：无目标处断开
+    ctx.strokeStyle=c.brand;ctx.lineWidth=2;ctx.lineJoin='round';ctx.beginPath();let pen=false;
+    for(let i=0;i<CAP;i++){const p=buf[i];if(!p||!p.valid){pen=false;continue}
+      if(!pen){ctx.moveTo(x(i),y(p.mm));pen=true}else ctx.lineTo(x(i),y(p.mm))}
+    ctx.stroke();
+    // 点：窗口内高亮，无目标画空心圆
+    for(let i=0;i<CAP;i++){const p=buf[i];if(!p)continue;
+      if(!p.valid){ctx.strokeStyle=c.dim;ctx.lineWidth=1.2;ctx.beginPath();ctx.arc(x(i),H-6,2.6,0,Math.PI*2);ctx.stroke();continue}
+      if(p.below){ctx.fillStyle=c.ok;ctx.beginPath();ctx.arc(x(i),y(p.mm),3.2,0,Math.PI*2);ctx.fill()}}
+  }
+
+  // ---------- 渲染 ----------
+  function renderStatus(d){
+    const s=(d&&d.status)||{},ready=!!(d&&d.ready);
+    $('readyChip').textContent=ready?'传感器就绪':(d&&d.degraded)?'运行中降级':'未就绪';$('readyChip').className='chip'+(ready?'':' warn');
+    $('stateChip').textContent=ready?(s.state||'—'):'—';
+    $('trigChip').textContent=!!(d&&d.trigger)?'触发抽奖：开':'触发抽奖：关';$('trigChip').className='chip'+(d&&d.trigger?' warn':'');
+    $('winLabel').textContent=num(d&&d.near_mm)+' ~ '+num(d&&d.threshold_mm)+' mm';
+    const valid=!!s.last_valid,mm=num(s.last_mm);
+    const dv=$('distV');
+    if(!ready){dv.textContent='—';dv.className='tof-dist no-target';$('distSub').textContent='传感器未就绪'}
+    else if(!valid){dv.textContent='无目标';dv.className='tof-dist no-target';$('distSub').textContent='回波 '+(num(s.last_sig_mcps)).toFixed(2)+' Mcps · 环境 '+(num(s.last_amb_mcps)).toFixed(2)+' Mcps · SPAD '+num(s.last_spads)}
+    else{dv.textContent=mm+' mm';dv.className='tof-dist'+(s.last_below?' in-window':'');$('distSub').textContent='有效 · 回波 '+(num(s.last_sig_mcps)).toFixed(2)+' Mcps · 环境 '+(num(s.last_amb_mcps)).toFixed(2)+' Mcps · SPAD '+num(s.last_spads)+(s.last_below?' · 在触发窗口内':' · 窗口外')}
+    $('countV').textContent=ready?String(num(s.count)):'—';
+    $('endsV').textContent=ready?String(num(s.passes_ended)):'—';
+    $('glitchV').textContent=ready?(num(s.glitches)+' / '+num(s.suppressed)):'—';
+    $('framesV').textContent=ready?(num(s.frames_total)+' / '+num(s.interrupts)):'—';
+    $('errV').textContent=ready?(num(s.i2c_errors)+' / '+num(s.queue_overflow)):'—';
+    $('lastV').textContent=ready&&num(s.last_start_s)>=0?('开机 '+num(s.last_start_s).toFixed(3)+' 秒起，'+num(s.last_frames)+' 帧，首帧 '+num(s.last_first_mm)+' mm，最近 '+num(s.last_min_mm)+' mm，历时 '+num(s.last_duration_ms).toFixed(0)+' ms'):'尚无';
+    const hex=n=>num(n).toString(16).toUpperCase().padStart(2,'0');
+    $('pinV').textContent=('SDA G'+num(d&&d.sda)+' / SCL G'+num(d&&d.scl)+' / INT G'+num(d&&d.pin_int))+(ready&&num(d&&d.model_id)?' · 0x'+hex(d.model_id)+' rev '+num(d&&d.rev_major)+'.'+num(d&&d.rev_minor):'');
+    $('resetBtn').disabled=!ready||S.busy;
+    // 触发检测：计数递增
+    if(ready&&S.lastCount>=0&&num(s.count)>S.lastCount){flashHit()}
+    if(ready)S.lastCount=num(s.count);
+    // 曲线推进
+    if(ready){buf.push({mm,valid,below:!!s.last_below});buf.shift()}else{buf.push(null);buf.shift()}
+    scheduleDraw();
+  }
+  function flashHit(){
+    S.hits++;$('hitCount').textContent=String(S.hits);
+    const el=$('hitIcon');el.classList.remove('hit');void el.offsetWidth;el.classList.add('hit');
+    clearTimeout(S.hitTimer);S.hitTimer=setTimeout(()=>el.classList.remove('hit'),600);
+  }
+  function scheduleDraw(){if(S.raf)return;S.raf=requestAnimationFrame(()=>{S.raf=0;draw()})}
+  function fillParams(d){
+    $('near').value=String(num(d.near_mm));$('far').value=String(num(d.threshold_mm));$('confirm').value=String(num(d.confirm_frames));$('cool').value=String(num(d.cooldown_ms));$('trig').checked=!!d.trigger;
+    const defs=d.defaults||{},custom=num(d.near_mm)!==num(defs.near_mm)||num(d.threshold_mm)!==num(defs.threshold_mm)||num(d.confirm_frames)!==num(defs.confirm_frames)||num(d.cooldown_ms)!==num(defs.cooldown_ms)||!!d.trigger!==!!defs.trigger;
+    $('paramChip').textContent=custom?'已自定义':'出厂默认';$('paramChip').className='chip'+(custom?' warn':'');
+  }
+  const inputs=()=>({near_mm:Math.round(num($('near').value)),threshold_mm:Math.round(num($('far').value)),confirm_frames:Math.round(num($('confirm').value)),cooldown_ms:Math.round(num($('cool').value)),trigger:$('trig').checked});
+  // 与固件 TofParamsCheck 同口径（用响应里的 range）；返回错误文案（空串 = 合法）
+  function validate(p){
+    const r=(S.data&&S.data.range)||{near_mm_min:0,near_mm_max:2000,threshold_mm_min:50,threshold_mm_max:2000,confirm_frames_min:1,confirm_frames_max:10,cooldown_ms_min:0,cooldown_ms_max:10000};
+    if(!(p.near_mm>=r.near_mm_min&&p.near_mm<=r.near_mm_max))return '窗口内边界必须在 '+r.near_mm_min+' ~ '+r.near_mm_max+' 毫米之间';
+    if(!(p.threshold_mm>=r.threshold_mm_min&&p.threshold_mm<=r.threshold_mm_max))return '窗口外边界必须在 '+r.threshold_mm_min+' ~ '+r.threshold_mm_max+' 毫米之间';
+    if(p.near_mm>=p.threshold_mm)return '窗口内边界必须小于外边界';
+    if(!(p.confirm_frames>=r.confirm_frames_min&&p.confirm_frames<=r.confirm_frames_max))return '连续确认帧数必须在 '+r.confirm_frames_min+' ~ '+r.confirm_frames_max+' 之间';
+    if(!(p.cooldown_ms>=r.cooldown_ms_min&&p.cooldown_ms<=r.cooldown_ms_max))return '冷却时间必须在 '+r.cooldown_ms_min+' ~ '+r.cooldown_ms_max+' 毫秒之间';
+    return '';
+  }
+
+  // ---------- 取数 ----------
+  async function load(){
+    if(S.busy)return;
+    try{const d=await L.api('/api/tof');S.data=d;renderStatus(d);if(!S.dirty)fillParams(d);if(S.failShown){S.failShown=false;hideMsg('pageMsg')}}
+    catch(e){L.connection(false);if(!S.failShown){S.failShown=true;showMsg('pageMsg','err','读取失败：'+e.message)}}
+  }
+  async function save(body,okText){
+    if(S.busy)return;
+    S.busy=true;renderStatus(S.data);
+    try{const r=await L.api('/api/tof','PUT',body);S.dirty=false;hideMsg('paramMsg');toast(okText+(r.applied===false?'（传感器当前未就绪，下次启动生效）':''));await load()}
+    catch(e){showMsg('paramMsg','err',e.message)}
+    finally{S.busy=false;renderStatus(S.data)}
+  }
+
+  // ---------- 接线 ----------
+  $('saveBtn').onclick=()=>{const p=inputs(),err=validate(p);if(err){showMsg('paramMsg','err',err);return}save(p,'参数已保存并立即生效')};
+  $('defaultsBtn').onclick=()=>{
+    const defs=(S.data&&S.data.defaults)||{near_mm:200,threshold_mm:500,confirm_frames:1,cooldown_ms:2000,trigger:false};
+    save({near_mm:num(defs.near_mm),threshold_mm:num(defs.threshold_mm),confirm_frames:num(defs.confirm_frames),cooldown_ms:num(defs.cooldown_ms),trigger:!!defs.trigger},'已恢复出厂参数（触发关闭）');
+  };
+  $('resetBtn').onclick=async()=>{
+    if(S.busy)return;
+    if(!await L.confirm('计数清零','将 TOF 计数与统计清零（不影响参数），确定？','清零'))return;
+    try{await L.api('/api/tof/reset','POST',{});S.lastCount=-1;toast('计数已清零');await load()}
+    catch(e){showMsg('pageMsg','err',e.message)}
+  };
+  $('refreshBtn').onclick=()=>load();
+  ['near','far','confirm','cool','trig'].forEach(id=>$(id).addEventListener('input',()=>{S.dirty=true;hideMsg('paramMsg')}));
+  window.addEventListener('resize',resize);
+  resize();
+  const timer=setInterval(()=>{if(!document.hidden&&!S.busy)load()},POLL_MS);
+  window.addEventListener('pagehide',()=>clearInterval(timer));
+  load();
+})();

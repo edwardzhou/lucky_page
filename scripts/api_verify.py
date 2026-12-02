@@ -207,8 +207,7 @@ if code == 200:
     code2, data2, _ = call("GET", "/api/status")
     check("校时后 /api/status time_synced 或 now 合理", code2 == 200 and b"now" in data2)
 
-print("\n⑤c 红外计数时间参数（specs/2026-11-28-ir-params-ui；可逆：改 → 读回 → 还原；负例不落库）")
-code, data, _ = call("GET", "/api/ir")
+print("\n⑤c 红外计数时间参数（specs/2026-11-28-ir-params-ui；可逆：改 → 读回 → 还原；负例不落库）")code, data, _ = call("GET", "/api/ir")
 ir0 = json.loads(data) if code == 200 else None
 check("GET /api/ir 含参数/默认值/状态", ir0 is not None and "min_block_us" in ir0 and "defaults" in ir0
       and "edge_rate" in ir0.get("status", {}), f"HTTP {code}: {data[:120]!r}")
@@ -231,6 +230,27 @@ if ir0 is not None:
         check("还原后与原始一致", back.get("min_block_us") == ir0["min_block_us"]
               and back.get("gap_merge_us") == ir0["gap_merge_us"],
               f"读回 {back.get('min_block_us')}/{back.get('gap_merge_us')}")
+
+print("\n⑤c-2 TOF 落体检测（specs/2026-12-02-vl53l0x-tof；只读 + 负例，不改参数、不触发）")
+code, data, _ = call("GET", "/api/tof")
+tof0 = json.loads(data) if code == 200 else None
+check("GET /api/tof 含参数/范围/状态", tof0 is not None and all(k in tof0 for k in ("ready", "threshold_mm", "defaults", "range", "status")),
+      f"HTTP {code}: {data[:120]!r}")
+if tof0 is not None:
+    check("TOF 状态含 state/count/i2c_errors",
+          all(k in tof0.get("status", {}) for k in ("state", "count", "i2c_errors", "interrupts")), f"{tof0.get('status')}")
+    check("TOF 阈值出厂值在范围内（≤255 是硬约束）",
+          50 <= tof0.get("threshold_mm", 0) <= 255, f"threshold_mm={tof0.get('threshold_mm')}")
+    check("TOF 触发默认关（安全：误触发会翻页+出票）", tof0.get("trigger") in (False, 0), f"trigger={tof0.get('trigger')}")
+expect_status("PUT /api/tof 阈值越界(300) → 400", "PUT", "/api/tof", 400, json.dumps({"threshold_mm": 300}))
+expect_status("PUT /api/tof 确认帧=0 → 400", "PUT", "/api/tof", 400, json.dumps({"confirm_frames": 0}))
+expect_status("PUT /api/tof 非整数 → 400", "PUT", "/api/tof", 400, json.dumps({"cooldown_ms": 1.5}))
+expect_status("PUT /api/tof 空体 → 400", "PUT", "/api/tof", 400, "{}")
+if tof0 is not None:
+    back = json.loads(call("GET", "/api/tof")[1])
+    check("负例未改动 TOF 参数", back.get("threshold_mm") == tof0["threshold_mm"]
+          and back.get("confirm_frames") == tof0["confirm_frames"],
+          f"读回 {back.get('threshold_mm')}/{back.get('confirm_frames')}")
 
 print("\n⑤b 行程偏移调整（标定「页码调整模式」；改完必须还原）")
 code, data, _ = call("GET", "/api/adjust")
@@ -444,7 +464,8 @@ print("\n⑦ 打印机状态（只读检查，**不出纸**）")
 code, data, _ = call("GET", "/api/status")
 if code == 200:
     st = json.loads(data)
-    check("GET /api/status 含打印机状态", "printer_fault" in st, f"keys={sorted(st)[:8]}")
+    check("GET /api/status 含打印机状态", "printer_fault" in st and "printer_present" in st
+          and "printer_enabled" in st, f"keys={sorted(st)[:8]}")
     check("打印机无故障（只读检查，不出纸）", not st.get("printer_fault"),
           f"printer_fault={st.get('printer_fault')}")
 else:

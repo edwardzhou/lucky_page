@@ -59,6 +59,10 @@ private:
     static esp_err_t IrGetHandler(httpd_req_t* req);
     static esp_err_t IrPutHandler(httpd_req_t* req);
     static esp_err_t IrResetHandler(httpd_req_t* req);
+    // VL53L0X 落体检测（2026-12-02）：GET 参数+实时状态 / PUT 参数（校验失败 400 不落库）/ POST 计数清零
+    static esp_err_t TofGetHandler(httpd_req_t* req);
+    static esp_err_t TofPutHandler(httpd_req_t* req);
+    static esp_err_t TofResetHandler(httpd_req_t* req);
 
     // ---- 奖池/页数/标定 ----
     static esp_err_t PrizesGetHandler(httpd_req_t* req);

@@ -107,6 +107,14 @@ static_assert(IR_OBSTACLE_GPIO != GPIO_NUM_19 && IR_OBSTACLE_GPIO != GPIO_NUM_20
 // （SD 卡引脚块已删除：lucky-page 从未实现 SD，logo/奖池走 SPIFFS；
 //   且原 10/11/9/12 与现在的打印机 9/10/11 冲突）
 
+// ===== VL53L0X TOF 落体检测（GY-VL53L0X V2，中断阈值法；2026-12-02）=====
+// 模块板载 I2C 电平转换 + 上拉，SDA/SCL/GPIO1 直连；XSHUT 悬空（板载 47 kΩ 上拉，传感器常开）。
+// 本板空闲脚充足，取三个不在任何护栏里的脚；G33～37（Octal PSRAM）与 strapping 脚一律不碰。
+#define TOF_I2C_SDA_GPIO     GPIO_NUM_6
+#define TOF_I2C_SCL_GPIO     GPIO_NUM_12
+#define TOF_INT_GPIO         GPIO_NUM_39
+#define TOF_XSHUT_GPIO       (-1)          // 未接
+
 // ===== 欢迎音喇叭（I2S → MAX98357A 数字功放，2026-10-25）=====
 // 引脚对齐 xiaozhi-esp32 小智 S3（bread-compact-wifi）喇叭配置（specs/2026-10-25）：
 //   ESP32 BCLK=G15 → 功放 BCLK；LRCK=G16 → 功放 LRC；DOUT=G7 → 功放 DIN
@@ -122,6 +130,7 @@ static_assert(IR_OBSTACLE_GPIO != GPIO_NUM_19 && IR_OBSTACLE_GPIO != GPIO_NUM_20
      (p) != DMX512_TX_PIN && (p) != DMX512_RX_PIN && (p) != DMX512_DE_PIN && \
      (p) != BUTTON_MODULE_GPIO && (p) != RESET_BUTTON_GPIO && (p) != IR_RECEIVER_GPIO && \
      (p) != IR_OBSTACLE_GPIO && \
+     (p) != TOF_I2C_SDA_GPIO && (p) != TOF_I2C_SCL_GPIO && (p) != TOF_INT_GPIO && \
      (p) != GPIO_NUM_19 && (p) != GPIO_NUM_20 && (p) != GPIO_NUM_43 && (p) != GPIO_NUM_44)
 static_assert(SPEAKER_PINS_OK(SPEAKER_I2S_BCLK_PIN), "喇叭 BCLK 与现有外设/禁用脚冲突");
 static_assert(SPEAKER_PINS_OK(SPEAKER_I2S_LRCK_PIN), "喇叭 LRCK 与现有外设/禁用脚冲突");
@@ -146,6 +155,7 @@ static_assert(SPEAKER_I2S_BCLK_PIN != SPEAKER_I2S_LRCK_PIN &&
      (p) != BUTTON_MODULE_GPIO && (p) != RESET_BUTTON_GPIO && (p) != IR_RECEIVER_GPIO && \
      (p) != IR_OBSTACLE_GPIO && \
      (p) != SPEAKER_I2S_BCLK_PIN && (p) != SPEAKER_I2S_LRCK_PIN && (p) != SPEAKER_I2S_DOUT_PIN && \
+     (p) != TOF_I2C_SDA_GPIO && (p) != TOF_I2C_SCL_GPIO && (p) != TOF_INT_GPIO && \
      (p) != GPIO_NUM_19 && (p) != GPIO_NUM_20 && (p) != GPIO_NUM_43 && (p) != GPIO_NUM_44)
 static_assert(SD_PINS_OK(SD_PIN_MISO), "SD MISO 与现有外设/禁用脚冲突");
 static_assert(SD_PINS_OK(SD_PIN_SCK), "SD SCK 与现有外设/禁用脚冲突");
@@ -156,6 +166,21 @@ static_assert(SD_PIN_MISO != SD_PIN_SCK && SD_PIN_MISO != SD_PIN_MOSI &&
               SD_PIN_SCK != SD_PIN_CS && SD_PIN_MOSI != SD_PIN_CS,
               "SD 四个脚不能互相同脚");
 
+// TOF 三脚护栏：不落在本板任何已有功能脚、Flash/PSRAM（G26～37）、strapping（G0/G3/G45/G46）、USB/UART0 上
+#define TOF_PINS_OK(p) \
+    ((p) != PRINTER_TX_PIN && (p) != PRINTER_RX_PIN && (p) != PRINTER_FLOW_PIN && \
+     (p) != DMX512_TX_PIN && (p) != DMX512_RX_PIN && (p) != DMX512_DE_PIN && \
+     (p) != BUTTON_MODULE_GPIO && (p) != RESET_BUTTON_GPIO && (p) != IR_RECEIVER_GPIO && \
+     (p) != IR_OBSTACLE_GPIO && \
+     (p) != SPEAKER_I2S_BCLK_PIN && (p) != SPEAKER_I2S_LRCK_PIN && (p) != SPEAKER_I2S_DOUT_PIN && \
+     (p) != SD_PIN_MISO && (p) != SD_PIN_SCK && (p) != SD_PIN_MOSI && (p) != SD_PIN_CS && \
+     !((p) >= GPIO_NUM_26 && (p) <= GPIO_NUM_37) && \
+     (p) != GPIO_NUM_0 && (p) != GPIO_NUM_45 && (p) != GPIO_NUM_46 && \
+     (p) != GPIO_NUM_19 && (p) != GPIO_NUM_20 && (p) != GPIO_NUM_43 && (p) != GPIO_NUM_44)
+static_assert(TOF_PINS_OK(TOF_I2C_SDA_GPIO), "TOF SDA 与现有外设/禁用脚冲突");
+static_assert(TOF_PINS_OK(TOF_I2C_SCL_GPIO), "TOF SCL 与现有外设/禁用脚冲突");
+static_assert(TOF_PINS_OK(TOF_INT_GPIO), "TOF INT 与现有外设/禁用脚冲突");
+
 // ---- 运行期打印机引脚护栏（pswap/pscan 可改并持久化；不许碰系统脚与其它外设）----
 #define BOARD_PRINTER_PIN_OK(p)                                          \
     ((p) != GPIO_NUM_19 && (p) != GPIO_NUM_20 && (p) != GPIO_NUM_43 && \
@@ -163,10 +188,12 @@ static_assert(SD_PIN_MISO != SD_PIN_SCK && SD_PIN_MISO != SD_PIN_MOSI &&
      (p) != DMX512_DE_PIN && (p) != BUTTON_MODULE_GPIO && (p) != RESET_BUTTON_GPIO && \
      (p) != IR_RECEIVER_GPIO && (p) != IR_OBSTACLE_GPIO && (p) != SPEAKER_I2S_BCLK_PIN && \
      (p) != SPEAKER_I2S_LRCK_PIN && (p) != SPEAKER_I2S_DOUT_PIN && \
-     (p) != SD_PIN_MISO && (p) != SD_PIN_SCK && (p) != SD_PIN_MOSI && (p) != SD_PIN_CS)
+     (p) != SD_PIN_MISO && (p) != SD_PIN_SCK && (p) != SD_PIN_MOSI && (p) != SD_PIN_CS && \
+     (p) != TOF_I2C_SDA_GPIO && (p) != TOF_I2C_SCL_GPIO && (p) != TOF_INT_GPIO)
 // pscan 候选：本板安全空闲脚（原 console_cmd.cc 写死的表已过时 —— 含被 SD 占用的 13/14/21/47、恢复键 G5
 // 与红外避障 G2：pscan 会对候选脚做 gpio_reset_pin，把在用的外设脚列进来会被打断）
-constexpr int kBoardScanCandidates[] = {1, 6, 9, 10, 11, 12, 39, 40, 41, 42, 48};
+// 2026-12-02：6/12/39 给了 TOF，移出
+constexpr int kBoardScanCandidates[] = {1, 9, 10, 11, 40, 41, 42, 48};
 
 // 与板型无关的外设参数 + 打印机引脚解析器（必须在引脚宏与 BOARD_PRINTER_PIN_OK 定义之后）
 #include "boards/common/board_common.h"

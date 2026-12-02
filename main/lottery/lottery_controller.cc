@@ -256,7 +256,7 @@ void LotteryController::OnScheduleDone() {
         }
 
         if (!printer_.Enqueue(tmpl, p)) {
-            ESP_LOGE(TAG, "打印队列满（上一张未完成），跳过打印");
+            ESP_LOGE(TAG, "打印未入队（上一张未完成 或 打印机无信号已禁用），跳过打印");
             last_.print = PrintOutcome::kSkipped;
             EnterDone();
             return;

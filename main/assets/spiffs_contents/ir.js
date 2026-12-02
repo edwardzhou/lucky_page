@@ -91,6 +91,7 @@
  $('refreshBtn').onclick=()=>load();
  ['minBlock','gapMerge'].forEach(id=>$(id).addEventListener('input',()=>{S.dirty=true;hideMsg('paramMsg');updateGapHint()}));
  load();
- const timer=setInterval(()=>{if(!document.hidden&&!S.busy)load()},1000);
+
+  const timer=setInterval(()=>{if(!document.hidden&&!S.busy)load()},1000);
  window.addEventListener('pagehide',()=>clearInterval(timer));
 })();

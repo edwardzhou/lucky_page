@@ -62,6 +62,30 @@ inline PrinterPins ResolvePrinterPins(int cfg_tx, int cfg_rx, int cfg_flow) {
 #define IR_GAP_MERGE_US              1000000    // 空隙合并窗口（µs）：畅通不足 1 s 再次遮挡 = 同一物体
 #define IR_MIN_OBJECT_INTERVAL_US    2000000    // 用户约束：不同物体间隔 ≥ 2 s（只用于断言与文档，不参与逻辑）
 
+// ===== VL53L0X TOF 落体检测（**软件距离窗口**，2026-12-02；设计 specs/2026-12-02-vl53l0x-tof.md）=====
+// 传感器顺着下落路径看；High-speed profile 20 ms 一帧；**GPIO1 每帧中断**（NEW_MEASURE_READY），
+// 每帧读回距离，由 TofFallFilter 判断"落在 [TOF_NEAR_MM, TOF_THRESHOLD_MM] 窗口"且连续 N 帧 → 一次下落。
+// ⚠ 不用硬件阈值中断：ST API 的阈值上限 255 mm（超了会整表覆盖 20 ms 时序预算），而现场要求 20~50 cm 窗口。
+// 引脚 TOF_I2C_SDA_GPIO / TOF_I2C_SCL_GPIO / TOF_INT_GPIO / TOF_XSHUT_GPIO 由各板 config.h 定义；
+// XSHUT 为 -1 时未接（模块板载 47 kΩ 上拉，传感器常开）。
+// 手册上限 400 kHz，但 2026-12-02 真机实测：400 kHz 型号寄存器读回 0x56（应为 0xEE）；100 kHz 能读对，
+// 但 PerformRefSpadManagement（长序列）偶发 CONTROL_INTERFACE 失败 → 取 50 kHz 换余量。
+// 每帧 ~16 字节 ≈ 2.8 ms，50 Hz 也只占 14% 总线时间。
+#define TOF_I2C_HZ              50000
+#define TOF_I2C_ADDR            0x29     // 出厂默认地址；不做多传感器改址
+#define TOF_TIMING_BUDGET_US    20000    // High-speed profile；也是 API 硬下限（vl53l0x_api_core.cpp cMinTimingBudget）
+#define TOF_MODEL_ID            0xEE     // 寄存器 0xC0 期望值
+#define TOF_NEAR_MM             200      // 窗口内边界（近）：≥ 此值才算在区内（现场要求 20 cm）
+#define TOF_THRESHOLD_MM        500      // 窗口外边界（远）：≤ 此值才算在区内（现场要求 50 cm）
+#define TOF_CONFIRM_FRAMES      2        // 出厂连续确认帧数（真实落体每次只 1~2 帧有效）
+#define TOF_COOLDOWN_MS         2000     // 出厂冷却
+#define TOF_TRIGGER_DEFAULT     0        // 出厂不触发抽奖（误触发 = 翻页 + 出票）
+// 有效量程窗口：VL53L0X 在**无目标/超量程**时返回 0 mm（状态位仍是 0=有效）或 8190/8191。
+// 若不按量程过滤，"0 mm < 窗口" 会被当成"物体一直在区内" → 每 N 帧抖动就确认一次假落体
+//（2026-12-02 真机：清空视场后 16 s 数出 49 次假落体）。无效帧按"畅通"喂给过滤器。
+#define TOF_RANGE_MIN_VALID_MM  20
+#define TOF_RANGE_MAX_VALID_MM  8000
+
 // ---- 与板型无关的参数护栏（两块板都生效）----
 static_assert(BUTTON_MODULE_ACTIVE_LEVEL == 0 || BUTTON_MODULE_ACTIVE_LEVEL == 1,
               "按钮触发电平只能是 0 或 1");
@@ -77,5 +101,15 @@ static_assert(IR_MIN_BLOCK_US >= 0 && IR_MIN_BLOCK_US < IR_GAP_MERGE_US,
 // 合并窗口若 ≥ 物体最小间隔，相邻两个物体会被并成一个（少计）—— 这是本功能最关键的量纲
 static_assert(IR_GAP_MERGE_US < IR_MIN_OBJECT_INTERVAL_US,
               "红外避障空隙合并窗口必须小于物体最小间隔（2 秒）");
+static_assert(TOF_I2C_HZ <= 400000, "VL53L0X I2C 上限 400 kHz（手册 §3）");
+static_assert(TOF_TIMING_BUDGET_US >= 20000, "VL53L0X timing budget 下限 20 ms（ST API 硬限）");
+static_assert(TOF_THRESHOLD_MM >= 50 && TOF_THRESHOLD_MM <= TOF_RANGE_MAX_VALID_MM,
+              "TOF 窗口外边界须在 50～8000 mm（软件窗口，不再受硬件阈值 255 mm 限制）");
+static_assert(TOF_NEAR_MM >= 0 && TOF_NEAR_MM < TOF_THRESHOLD_MM, "TOF 窗口内边界须 ≥0 且小于外边界");
+static_assert(TOF_CONFIRM_FRAMES >= 1 && TOF_CONFIRM_FRAMES <= 10, "TOF 出厂确认帧数须在 1～10");
+static_assert(TOF_COOLDOWN_MS >= 0 && TOF_COOLDOWN_MS <= 10000, "TOF 出厂冷却须在 0～10000 ms");
+static_assert(TOF_I2C_SDA_GPIO != TOF_I2C_SCL_GPIO && TOF_I2C_SDA_GPIO != TOF_INT_GPIO &&
+                  TOF_I2C_SCL_GPIO != TOF_INT_GPIO && TOF_INT_GPIO >= 0,
+              "TOF 的 SDA/SCL/INT 三脚不能互相同脚；INT 必须配置");
 
 #endif  // _BOARDS_COMMON_BOARD_COMMON_H_

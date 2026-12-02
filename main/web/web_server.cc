@@ -230,6 +230,10 @@ esp_err_t WebServer::StatusHandler(httpd_req_t* req) {
                                 Application::GetInstance().printer().skipped_count());
         cJSON_AddBoolToObject(root, "printer_ready", app.printer().IsReady());
         cJSON_AddBoolToObject(root, "printer_fault", app.printer().Fault());
+        // 在位探测（2026-12-02）：printer_present 1 在线 / 0 探测中 / -1 无信号；printer_enabled=false → 打印已禁用
+        cJSON_AddNumberToObject(root, "printer_present", app.printer().present());
+        cJSON_AddBoolToObject(root, "printer_enabled", app.printer().printing_enabled());
+        cJSON_AddNumberToObject(root, "printer_skipped_no_signal", app.printer().skipped_no_printer());
         cJSON_AddBoolToObject(root, "wifi_up", wifi_manager::IsUp());
         cJSON_AddBoolToObject(root, "time_synced", TimeSource::GetInstance().IsSynced());
         cJSON_AddStringToObject(
@@ -1646,6 +1650,161 @@ esp_err_t WebServer::IrResetHandler(httpd_req_t* req) {
     return SendJson(req, "{\"ok\":true,\"status\":\"reset\"}");
 }
 
+// ============================ VL53L0X 落体检测（设计 specs/2026-12-02-vl53l0x-tof.md §11）============================
+// GET /api/tof —— 参数（当前生效 + 出厂 + 范围）与实时状态；模块未就绪 ready:false（页面据此提示）
+esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
+    const TofSensor* tof = Application::GetInstance().tof_sensor();
+    const TofSensor::TofStatus st = tof ? tof->Status() : TofSensor::TofStatus{};
+    const TofFallSnapshot& p = st.pass;
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddBoolToObject(root, "ready", st.ready);
+    cJSON_AddBoolToObject(root, "degraded", st.degraded);
+    cJSON_AddNumberToObject(root, "sda", st.sda);
+    cJSON_AddNumberToObject(root, "scl", st.scl);
+    cJSON_AddNumberToObject(root, "pin_int", st.pin_int);
+    cJSON_AddNumberToObject(root, "model_id", st.model_id);
+    cJSON_AddNumberToObject(root, "near_mm", st.params.near_mm);
+    cJSON_AddNumberToObject(root, "threshold_mm", st.params.threshold_mm);
+    cJSON_AddNumberToObject(root, "confirm_frames", st.params.confirm_frames);
+    cJSON_AddNumberToObject(root, "cooldown_ms", st.params.cooldown_ms);
+    cJSON_AddBoolToObject(root, "trigger", st.params.trigger);
+    cJSON_AddBoolToObject(root, "stream", st.stream);
+    cJSON* defs = cJSON_AddObjectToObject(root, "defaults");
+    cJSON_AddNumberToObject(defs, "near_mm", TofSensor::kDefaults.near_mm);
+    cJSON_AddNumberToObject(defs, "threshold_mm", TofSensor::kDefaults.threshold_mm);
+    cJSON_AddNumberToObject(defs, "confirm_frames", TofSensor::kDefaults.confirm_frames);
+    cJSON_AddNumberToObject(defs, "cooldown_ms", TofSensor::kDefaults.cooldown_ms);
+    cJSON_AddBoolToObject(defs, "trigger", TofSensor::kDefaults.trigger);
+    cJSON* range = cJSON_AddObjectToObject(root, "range");
+    cJSON_AddNumberToObject(range, "near_mm_min", kTofNearMinMm);
+    cJSON_AddNumberToObject(range, "near_mm_max", kTofNearMaxMm);
+    cJSON_AddNumberToObject(range, "threshold_mm_min", kTofThresholdMinMm);
+    cJSON_AddNumberToObject(range, "threshold_mm_max", kTofThresholdMaxMm);
+    cJSON_AddNumberToObject(range, "confirm_frames_min", kTofConfirmMin);
+    cJSON_AddNumberToObject(range, "confirm_frames_max", kTofConfirmMax);
+    cJSON_AddNumberToObject(range, "cooldown_ms_min", kTofCooldownMinMs);
+    cJSON_AddNumberToObject(range, "cooldown_ms_max", kTofCooldownMaxMs);
+
+    cJSON* s = cJSON_AddObjectToObject(root, "status");
+    cJSON_AddStringToObject(s, "state", TofFallStateName(p.state));
+    cJSON_AddNumberToObject(s, "count", (double)p.count);
+    cJSON_AddNumberToObject(s, "passes_ended", (double)p.passes_ended);
+    cJSON_AddNumberToObject(s, "confirm_seen", p.confirm_seen);
+    cJSON_AddNumberToObject(s, "in_fall_frames", (double)p.in_fall_frames);
+    cJSON_AddNumberToObject(s, "glitches", (double)p.glitches);
+    cJSON_AddNumberToObject(s, "suppressed", (double)p.suppressed);
+    cJSON_AddNumberToObject(s, "frames_total", (double)p.frames_total);
+    cJSON_AddNumberToObject(s, "last_mm", st.last_mm);
+    cJSON_AddNumberToObject(s, "last_status", st.last_status);
+    cJSON_AddBoolToObject(s, "last_below", p.last_below);
+    cJSON_AddNumberToObject(s, "last_sig_mcps", st.last_sig_mcps);
+    cJSON_AddNumberToObject(s, "last_amb_mcps", st.last_amb_mcps);
+    cJSON_AddNumberToObject(s, "last_spads", st.last_spads);
+    cJSON_AddNumberToObject(s, "interrupts", (double)st.interrupts);
+    cJSON_AddNumberToObject(s, "i2c_errors", (double)st.i2c_errors);
+    cJSON_AddNumberToObject(s, "queue_overflow", (double)st.queue_overflow);
+    cJSON_AddNumberToObject(s, "int_level", st.int_level);
+    cJSON_AddNumberToObject(s, "stack_high_water", st.stack_high_water);
+    cJSON_AddNumberToObject(s, "last_start_s", p.last_start_us >= 0 ? (double)p.last_start_us / 1e6 : -1);
+    cJSON_AddNumberToObject(s, "last_duration_ms", (double)p.last_duration_us / 1000.0);
+    cJSON_AddNumberToObject(s, "last_first_mm", p.last_first_mm);
+    cJSON_AddNumberToObject(s, "last_min_mm", p.last_min_mm);
+    cJSON_AddNumberToObject(s, "last_frames", p.last_frames);
+    return SendJson(req, JsonDump(root));
+}
+
+// PUT /api/tof —— {"threshold_mm"?, "confirm_frames"?, "cooldown_ms"?, "trigger"?}（缺省项沿用当前值）
+// 纯函数校验在 HTTP 任务内（失败 400 且不落库）；通过才进主线程写 Settings + SaveSync，再立即生效。
+// ⚠ 多字段可选：每个字段独立检查类型（铁律 24：不用"前一步的 ok"做后一步的门禁）。
+esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
+    const std::string body = ReadBody(req);
+    cJSON* root = cJSON_Parse(body.empty() ? "{}" : body.c_str());
+    if (root == nullptr) return SendError(req, "JSON 解析失败");
+    cJSON* jn = cJSON_GetObjectItem(root, "near_mm");
+    cJSON* jt = cJSON_GetObjectItem(root, "threshold_mm");
+    cJSON* jc = cJSON_GetObjectItem(root, "confirm_frames");
+    cJSON* jd = cJSON_GetObjectItem(root, "cooldown_ms");
+    cJSON* jg = cJSON_GetObjectItem(root, "trigger");
+    auto is_int = [](cJSON* j) {
+        return cJSON_IsNumber(j) && j->valuedouble == static_cast<double>(static_cast<int64_t>(j->valuedouble));
+    };
+    auto is_bool = [](cJSON* j) {
+        return cJSON_IsBool(j) || (cJSON_IsNumber(j) && (j->valuedouble == 0.0 || j->valuedouble == 1.0));
+    };
+    if ((jn != nullptr && !is_int(jn)) || (jt != nullptr && !is_int(jt)) || (jc != nullptr && !is_int(jc)) ||
+        (jd != nullptr && !is_int(jd))) {
+        cJSON_Delete(root);
+        return SendError(req, "near_mm / threshold_mm / confirm_frames / cooldown_ms 必须是整数");
+    }
+    if (jg != nullptr && !is_bool(jg)) {
+        cJSON_Delete(root);
+        return SendError(req, "trigger 必须是布尔（或 0/1）");
+    }
+    if (jn == nullptr && jt == nullptr && jc == nullptr && jd == nullptr && jg == nullptr) {
+        cJSON_Delete(root);
+        return SendError(req, "需要 near_mm / threshold_mm / confirm_frames / cooldown_ms / trigger 中的至少一个");
+    }
+    // 缺省项沿用当前值：优先驱动里实际生效的，其次 Settings（模块未就绪时）
+    const auto& settings = Settings::GetInstance();
+    TofFallParams cur;
+    cur.near_mm = settings.tof_near_mm();
+    cur.threshold_mm = settings.tof_thr_mm();
+    cur.confirm_frames = settings.tof_confirm();
+    cur.cooldown_ms = settings.tof_cool_ms();
+    cur.trigger = settings.tof_trigger() != 0;
+    if (const TofSensor* tof = Application::GetInstance().tof_sensor(); tof != nullptr && tof->ready()) {
+        cur = tof->Params();
+    }
+    TofFallParams p = cur;
+    if (jn != nullptr) p.near_mm = static_cast<int>(jn->valuedouble);
+    if (jt != nullptr) p.threshold_mm = static_cast<int>(jt->valuedouble);
+    if (jc != nullptr) p.confirm_frames = static_cast<int>(jc->valuedouble);
+    if (jd != nullptr) p.cooldown_ms = static_cast<int>(jd->valuedouble);
+    if (jg != nullptr) p.trigger = cJSON_IsBool(jg) ? cJSON_IsTrue(jg) : (jg->valuedouble != 0.0);
+    cJSON_Delete(root);
+    const TofParamIssue issue = TofParamsCheck(p);
+    if (issue != TofParamIssue::kOk) return SendError(req, TofParamIssueText(issue), 400);
+
+    struct Ctx {
+        bool ok = false;
+    };
+    auto ctx = std::make_shared<Ctx>();
+    MainSync([ctx, p]() -> std::string {
+        auto& s = Settings::GetInstance();
+        s.set_tof_near_mm(p.near_mm);
+        s.set_tof_thr_mm(p.threshold_mm);
+        s.set_tof_confirm(p.confirm_frames);
+        s.set_tof_cool_ms(p.cooldown_ms);
+        s.set_tof_trigger(p.trigger ? 1 : 0);
+        ctx->ok = s.SaveSync();
+        return "ok";
+    });
+    if (!ctx->ok) return SendError(req, "写入 NVS 失败：参数未保存", 500);
+    bool applied = false;
+    if (TofSensor* tof = Application::GetInstance().tof_sensor(); tof != nullptr && tof->ready()) {
+        applied = tof->ApplyParams(p);   // 线程安全：阈值写寄存器 + 过滤器立即生效
+        if (!applied) return SendError(req, "阈值写入传感器失败（I2C）：参数已保存，下次启动生效", 500);
+    }
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddBoolToObject(out, "ok", true);
+    cJSON_AddNumberToObject(out, "near_mm", p.near_mm);
+    cJSON_AddNumberToObject(out, "threshold_mm", p.threshold_mm);
+    cJSON_AddNumberToObject(out, "confirm_frames", p.confirm_frames);
+    cJSON_AddNumberToObject(out, "cooldown_ms", p.cooldown_ms);
+    cJSON_AddBoolToObject(out, "trigger", p.trigger);
+    cJSON_AddBoolToObject(out, "applied", applied);   // false = 模块未就绪，仅保存，下次启动生效
+    return SendJson(req, JsonDump(out));
+}
+
+// POST /api/tof/reset —— 计数与统计清零（不打断进行中的下落）
+esp_err_t WebServer::TofResetHandler(httpd_req_t* req) {
+    TofSensor* tof = Application::GetInstance().tof_sensor();
+    if (tof == nullptr || !tof->ready()) return SendError(req, "TOF 模块未就绪", 503);
+    tof->ResetCounter();
+    return SendJson(req, "{\"ok\":true,\"status\":\"reset\"}");
+}
+
 esp_err_t WebServer::WifiDeleteHandler(httpd_req_t* req) {
     // 语义（fail-safe）：body {"index":n} 删除单个；body {"all":true} 才清空全部。
     // 空 body / 无 index 一律**不做任何删除** —— 避免一次误请求把网络配置清光
@@ -1989,6 +2148,9 @@ bool WebServer::Start() {
         {"/api/ir", HTTP_GET, IrGetHandler, nullptr},
         {"/api/ir", HTTP_PUT, IrPutHandler, nullptr},
         {"/api/ir/reset", HTTP_POST, IrResetHandler, nullptr},
+        {"/api/tof", HTTP_GET, TofGetHandler, nullptr},
+        {"/api/tof", HTTP_PUT, TofPutHandler, nullptr},
+        {"/api/tof/reset", HTTP_POST, TofResetHandler, nullptr},
         {"/api/prizes", HTTP_GET, PrizesGetHandler, nullptr},
         {"/api/prizes", HTTP_PUT, PrizesPutHandler, nullptr},
         {"/api/prizes/reset-stock", HTTP_POST, PrizesResetStockHandler, nullptr},

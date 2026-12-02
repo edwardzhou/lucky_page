@@ -135,6 +135,12 @@ void Application::InitMotion() {
 
 void Application::InitPrinter() {
     auto& settings = Settings::GetInstance();
+    // 本板未接打印机（PRINTER_TX_PIN = -1，2026-12-02 用户要求先释放打印机端口给 TOF XSHUT）→ 整个打印服务不启动。
+    // 不影响抽奖：PrinterService 不存在时打印调用会被跳过（controller 的打印失败路径）。
+    if ((int)PRINTER_TX_PIN < 0) {
+        ESP_LOGW(TAG, "[5/7] 本板未接打印机（PRINTER_TX_PIN=-1）→ 打印功能关闭（抽奖不受影响；要恢复把 config.h 的打印机脚改回来）");
+        return;
+    }
     printer_service_ = std::make_unique<PrinterService>();
     // 打印机引脚来自 NVS（pswap 可改），但 NVS 可能继承自别的板型/固件：必须过本板护栏
     //（真机：S3-ETH 板沿用了 lucky 板的 9/10/11 = W5500 RST/INT/MOSI，打印会复位网口）
@@ -153,7 +159,8 @@ void Application::InitPrinter() {
         });
         // 流控（默认关；现场用串口 pflow 命令试方向，见 config.h 说明）
         printer_uart_set_flow(pins.flow, (printer_flow_t)settings.printer_flow_mode());
-        ESP_LOGI(TAG, "[5/7] 打印机服务就绪");
+        ESP_LOGI(TAG, "[5/7] 打印机服务就绪（在位探测进行中：%d 次 × %d ms，结果见 PrinterSvc 日志；串口 pstatus/penable）",
+                 PrinterService::kProbeAttempts, PrinterService::kProbeGapMs);
     }
 }
 
@@ -305,6 +312,65 @@ void Application::InitIrSensor() {
              (int)IR_OBSTACLE_GPIO);
 }
 
+void Application::InitTofSensor() {
+    // TOF 落体检测（2026-12-02，设计 specs/2026-12-02-vl53l0x-tof.md）：任一步失败只降级（规则 7）。
+    // 参数来自 Settings（Web/串口可改，立即生效），驱动层不直接依赖 Settings —— 这里读出后传进去，Start() 内再校验一次
+    auto& settings = Settings::GetInstance();
+    TofFallParams params;
+    params.threshold_mm = settings.tof_thr_mm();
+    params.near_mm = settings.tof_near_mm();
+    params.confirm_frames = settings.tof_confirm();
+    params.cooldown_ms = settings.tof_cool_ms();
+    params.trigger = settings.tof_trigger() != 0;
+    tof_sensor_ = std::make_unique<TofSensor>();
+    // 事件回调在 TOF 任务上下文（持驱动内部锁）→ 触发链路必须 Schedule 回主线程；
+    // 复用按钮的 draw_gate_（共享去抖/1 s 限流：按钮与落体互相不会双触发），再由控制器按状态拒绝
+    tof_sensor_->SetFallCallback([this](const TofFallEvent& e) {
+        if (e.kind != TofFallEvent::Kind::kFallStart || !e.want_trigger) return;
+        Schedule([this]() {
+            const int64_t now_ms = esp_timer_get_time() / 1000;
+            if (!draw_gate_.OnPress(now_ms)) {
+                ESP_LOGD(TAG, "TOF 触发忽略（去抖 %d 次 / 限流 %d 次，与按钮共享）",
+                         draw_gate_.rejected_debounce(), draw_gate_.rejected_cooldown());
+                return;
+            }
+            ESP_LOGI(TAG, "TOF 落体触发抽奖");
+            if (!controller_->Trigger()) {
+                ESP_LOGW(TAG, "TOF 触发被拒绝（状态 %s）", controller_->StateName());
+            }
+        });
+    });
+    tof_params_ = params;
+    if (!tof_sensor_->Start(params)) {
+        // 模块上电后可能需要数秒才可读（真机实测：型号寄存器前 ~5 s 读不出）→ 后台每 1 s 重试，最多 20 次；
+        // 不阻塞开机（规则 7：TOF 失败只降级）
+        ESP_LOGW(TAG, "TOF 未就绪（不影响抽奖/打印；原因见上方 TofFall 日志，串口 tof 可查；后台每 1 s 重试，最多 20 次）");
+        if (xTaskCreate(TofRetryEntry, "tof_retry", 5120, this, kMainTaskPrio - 1, nullptr) != pdPASS) {
+            ESP_LOGW(TAG, "TOF 重试任务创建失败（TOF 保持不可用）");
+        }
+        return;
+    }
+    ESP_LOGI(TAG, "[6/7] TOF 落体检测就绪 (SDA=G%d SCL=G%d INT=G%d，触发=%s；串口 tof 查看 / tof stream 标定 / tofsim 自检)",
+             (int)TOF_I2C_SDA_GPIO, (int)TOF_I2C_SCL_GPIO, (int)TOF_INT_GPIO, params.trigger ? "开" : "关");
+}
+
+void Application::TofRetryEntry(void* arg) {
+    auto* self = static_cast<Application*>(arg);
+    for (int i = 1; i <= 3; ++i) {   // 温和重试：每次都是一次完整初始化，避免猛敲传感器（真机会被敲到 I2C 卡死）
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        if (self->tof_sensor_->Start(self->tof_params_)) {
+            const TofFallParams p = self->tof_sensor_->Params();
+            ESP_LOGI(TAG, "TOF 就绪（后台重试第 %d 次成功）：SDA=G%d SCL=G%d INT=G%d，阈值 %d mm，连续 %d 帧，触发=%s",
+                     i, (int)TOF_I2C_SDA_GPIO, (int)TOF_I2C_SCL_GPIO, (int)TOF_INT_GPIO, p.threshold_mm,
+                     p.confirm_frames, p.trigger ? "开" : "关");
+            vTaskDelete(nullptr);
+            return;
+        }
+    }
+    ESP_LOGW(TAG, "TOF 后台重试 10 次仍不可用（不影响抽奖/打印；接线/供电确认后重启或跑 tof scan）");
+    vTaskDelete(nullptr);
+}
+
 bool Application::PrintTemplateForTest(const ReceiptTemplateV3& tmpl) {
     bool ok = printer_service_ && printer_service_->Enqueue(tmpl, MakeSampleParams());
     ESP_LOGI(TAG, "样张已入队（%u 块, %s）", (unsigned)tmpl.blocks.size(), ok ? "ok" : "busy");
@@ -361,9 +427,10 @@ void Application::Start() {
     // 时间基准（SNTP，Task 2.4）
     TimeSource::GetInstance().Init();
 
-    // 控制器（含开机归零，D11）
+    // 控制器（含开机归零，D11）。打印机用 printer() 取：本板未接打印机时它会**懒创建**一个未初始化实例
+    //（2026-12-02 真机：直接取 *printer_service_ 在打印机禁用时是空引用 → 归零时 printer_.Fault() 崩机）
     controller_ =
-        std::make_unique<LotteryController>(*engine_, *printer_service_, *pool_);
+        std::make_unique<LotteryController>(*engine_, printer(), *pool_);
 
     // 抽奖音效（2026-10-25）：表现层注入——控制器不依赖发声硬件（规则 5）
     controller_->SetSoundLeadMs(speaker::kSoundLeadMs);
@@ -377,6 +444,7 @@ void Application::Start() {
 
     InitButton();
     InitIrSensor();   // 红外避障物体经过计数（在 GPIO ISR 服务/任务体系就绪之后）
+    InitTofSensor();  // VL53L0X 落体检测（I2C + GPIO 中断；失败只降级）
 
     // 主循环任务
     if (xTaskCreate(MainTaskEntry, "app_main_loop", kMainTaskStack, this, kMainTaskPrio,

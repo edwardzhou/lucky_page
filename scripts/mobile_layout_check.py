@@ -27,7 +27,7 @@ from playwright.async_api import async_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "main" / "assets" / "spiffs_contents"
 PORT = 8898
-PAGES = ["index", "prizes", "receipt", "pages", "logo", "calibrate", "wifi", "sound", "sdcard", "ir"]
+PAGES = ["index", "prizes", "receipt", "pages", "logo", "calibrate", "wifi", "sound", "sdcard", "ir", "tof"]
 # 截图目录：POSIX 沿用 /tmp；Windows 下 /tmp 会落到当前盘根目录（常无权限）→ 用系统临时目录；可用环境变量覆盖
 SHOTS = pathlib.Path(os.environ.get("LUCKY_SHOTS_DIR") or
                       ("/tmp/lucky-mobile-v2" if os.name != "nt"

@@ -58,6 +58,7 @@ TTL 热敏打印机出票；Web 页面配置奖池/小票版式/Logo/标定/WiFi
 | 参数 | 115200 8N1；`ppins` 判读：G10 应"外部驱动=高"、G11 应"外部驱动=低" |
 | 现场命令 | `pstatus ppins pprobe pscan pswap pflow off\|cts\|rts\|both pdump psample` |
 | 流控 | **默认 `off`**；`cts` 在部分机型会让写入超时（实测），另有主动限速兜底 |
+| **在位探测（2026-12-02）** | 启动时发 `DLE EOT 1` + `GS r 1`：**无短应答 → present=-1 → 打印禁用**（`Enqueue` 直接拒、开奖不等待、状态行显示"未连接"）。探测在打印任务里做（4 次×500 ms，**期间有任务入队立即中断**），禁用中空闲每 10 s 自动重探（热插拔恢复）；`penable on\|off\|auto` 强制/恢复，**强制态落 NVS（`printer_pforce` 0/1/2）重启保持**（不支持状态查询的机型一次 `penable on` 长期可用；强制态跳过启动探测）；`pprobe` 手动探测清除强制态；`pstatus` 有 present 行（评审 `2026-12-02-printer-presence`） |
 
 ### 1.3 打印机能力边界（**真机实测，别再假设**）
 
@@ -97,6 +98,7 @@ TTL 热敏打印机出票；Web 页面配置奖池/小票版式/Logo/标定/WiFi
 | IR 接收 | GPIO3（预留，遥控接收从未实现；与下面的避障模块不是一回事） |
 | **红外避障模块（物体经过计数，2026-11-28）** | **GPIO18**（初版 GPIO2 一开机就有 24~38 kHz 边沿风暴 → 用户要求改接；改回只改 `IR_OBSTACLE_GPIO`；S3-ETH 取 G48 未验），**遮挡=低**，内部上拉；**GPIO 双沿中断**打 µs 时间戳（1 cm 物体 1 m 落下遮光仅 ≈2.3 ms，轮询会漏）；纯逻辑 `IrPassCounter`：**最短有效遮挡**（出厂 1 ms，短于此=毛刺）+ **空隙合并窗口**（出厂 1 s，畅通不足又遮挡=同一物体），前沿计数、持续遮挡不限时、开机已遮挡不计数；两参数**网页「红外计数」tab / `PUT /api/ir` 可配**（0~100 ms / 100 ms~10 s，min<gap，落 NVS 立即生效，评审 47）。输入悬浮/未供电/比较器振荡 → 边沿率数万/s：风暴保护（关脚中断 20~200 ms）+ ⚠ 诊断，此时计数不可信。与 DMX RX 共脚依据：DMX 纯发送、RX 从未分配、DE 恒高 → 485 RO 高阻（"自动换向"模块的 RO 会推挽对冲）；串口 `ir`/`irsim`（评审 46） |
 | **恢复默认配置按钮** | **GPIO5**（上拉输入、**按下为低**、**长按 5 秒**）→ 复位**网络**配置：热点名/密码(=12345678)/已保存网络/IP=DHCP；**开机 30 s 内忽略**；奖池/模板/标定**不动** |
+| **VL53L0X TOF 落体检测（2026-12-02，真机已打通）** | S3-ETH：**SDA=G21 / SCL=G15 / INT=G38 / XSHUT=G2**（G2 原打印机 RX，用户要求本板先不接打印机 → `PRINTER_TX/RX=-1`、打印服务不启动；**恢复打印要同时把 XSHUT 改回 -1**，G2 不能两用）。lucky：**G6/G12/G39**。⚠ **G35～37 不可用**（S3R8 Octal PSRAM 同焊盘）；⚠ **G18 不是自由脚**（485 RO 推挽）。**判定 = 软件距离窗口 `[TOF_NEAR_MM, TOF_THRESHOLD_MM]`（出厂 200~500 mm）+ GPIO1 每帧中断**（硬件阈值上限 255 mm，做不了 50 cm）；每帧 ~28 fps。⚠ **阈值/窗口不受 255 限制**（不再写阈值寄存器）；⚠ **型号在 `ProductType`**（`ProductId[0]` 是 `'V'`=0x56）；⚠ **无目标读 0 mm/8191 且状态位仍 0** → 按 `TOF_RANGE_MIN_VALID_MM..MAX` 判无效；⚠ **回波率门限降到 0.1 Mcps**（20~50 cm 小目标回波 0.1~0.3，0.25 会判无目标）；**真实落体穿过窗口只有 1~3 帧 → 确认帧数用 1**（冷却 2 s 兜底）。**50 kHz**（400 kHz 读回 0x56、100 kHz SPAD 偶发 -20）。驱动自带：INT 常低自愈读帧、任务等待上限 50 ms、降级后 3 s **XSHUT 硬复位自愈**、后台启动重试 3×3 s。串口 `tof`/`tof scan`/`tof set <内> <外> <帧> <冷却> [触发]`/`tof xshut`/`tofsim`、`GET/PUT /api/tof`（含 `near_mm`）、网页「红外计数」下部 TOF 卡（评审 `2026-12-02-vl53l0x-tof` P11～P16） |
 | **禁用引脚** | **G43/G44**（板上 TX0/RX0，接 USB-UART 桥）、**G19/G20**（USB D±） |
 | 默认机械参数 | 30 页、`step_speed=60`、`min_page_gap_dmx=8`、行程跨度 0..255 |
 | 抽奖时长模型 | `expected = 40 × (Σ⌈d/40⌉ − (延迟数−1))` ms（引擎同 tick 内推进，每个延迟少 1 tick）；n=18→4040ms / n=20→4400ms |
@@ -155,7 +157,7 @@ TTL 热敏打印机出票；Web 页面配置奖池/小票版式/Logo/标定/WiFi
 |---|---|
 | 选板 | Kconfig「lucky-page → 开发板型号」`BOARD_TYPE_LUCKY`（默认）/ `BOARD_TYPE_ETH`；`boards/board_config.h` 按它选 `boards/<板>/config.h`，**驱动层只 include `board_config.h`**；与板型无关的参数（去抖/波特率/采样率…）在 `boards/common/board_common.h` |
 | 构建 | `scripts\build s3-eth build` / `bash scripts/build.sh s3-eth …` → **独立 `sdkconfig.eth`**（由 `sdkconfig.defaults` + `sdkconfig.defaults.eth` 生成）+ `build-esp32s3-eth/`；两个板型产物并存，切板不用 fullclean |
-| 接线（用户选定，`boards/esp32s3_eth/config.h`）| DMX TX G17 / RX G18 / DE G16；打印机 TX G1 / RX G2 / CTS G38；抽奖按钮 G39；恢复按钮 G40；喇叭 BCLK G41 / LRCK G42 / DOUT G47；红外（未用）G15；**SD = 板载 TF 座** CS G4 / MISO G5 / MOSI G6 / SCK G7（**SPI3**） |
+| 接线（用户选定，`boards/esp32s3_eth/config.h`）| DMX TX G17 / RX G18 / DE G16；打印机 TX G1 / RX G2 / CTS **无（2026-12-02 起 G38 让给 TOF 中断，PRINTER_FLOW_PIN=-1）**；抽奖按钮 G39；恢复按钮 G40；喇叭 BCLK G41 / LRCK G42 / DOUT G47；**TOF：SDA G15 / SCL G21 / INT G38**（原红外 G15、WS2812 G21）；**SD = 板载 TF 座** CS G4 / MISO G5 / MOSI G6 / SCK G7（**SPI3**） |
 | 板载固定 | W5500：SPI2，MOSI G11 / MISO G12 / SCLK G13 / CS G14 / RST G9 / INT G10，20 MHz |
 | **排针只有 13 个可用 GPIO** | G1、G2、G15~G18、G38~G42、G47、G48。占死：G0/3/45/46 strapping、G4~7 TF 座、**G8 摄像头电源门控（不在排针上，不能当按钮）**、G9~14 W5500、G19/20 USB、G21 WS2812、G26~37 Octal PSRAM、G43/44 UART0 —— `config.h` 的 static_assert 拒绝任何功能脚落在上面 |
 | **TF 与 W5500 不能共用 SPI 主机** | 两者引脚不同（4~7 vs 9~14），SD 必须 SPI3、W5500 SPI2；`static_assert(ETH_SPI_HOST != SD_SPI_HOST)` |
@@ -187,6 +189,14 @@ main/
                             按钮去抖限流 / 恢复手势可信性 / **红外经过计数状态机**（Idle→Pending→Blocked→Clearing）
   ir/ir_sensor.{h,cc}       红外避障驱动：GPIO 双沿中断 → 队列 → 任务喂 IrPassCounter；风暴保护、边沿率诊断、
                             irsim 注入（BeginInjection 暂停真实中断）。**tick 只在队列清空后**（铁律 38）
+  tof_fall_filter.{h,cc}    **TOF 落体检测纯逻辑**（根目录，上片上单测）：逐帧样本 → 一次下落；连续 N 帧确认 /
+                            静默 60 ms 结束 / 冷却抑制 / 开机守卫；`TofParamsCheck`（阈值 ≤255 的硬约束在注释里）
+  tof/tof_sensor.{h,cc}     VL53L0X 驱动：I2C 总线 + ST API 初始化链（Adafruit begin 同序）+ 连续测距 + 阈值中断
+                            → GPIO 下降沿 → 队列 → 任务喂过滤器；流式模式（NEW_MEASURE_READY）、tofsim 注入、降级
+  tof/tof_i2c_bus.{h,cc}    I2C 总线/设备句柄（IDF 6.1 只有设备句柄版事务；错误计数、总线复位）
+  tof/vl53l0x_platform.cc   ST API 平台契约（12 个函数）的 i2c_master 实现（vendor 目录**只改** vl53l0x_i2c_platform.h）
+  tof/vl53l0x_api/          ST 官方 API 原文（BSD-3，见其 README 的来源 blob/许可证/API 行为核对结论）
+  printer/printer_probe.{h,cc}  打印机在位判定纯函数（verdict/combine/printing_enabled，上片上单测）
   boards/board_config.h     板型选择（Kconfig BOARD_TYPE → boards/<板>/config.h）；驱动层只 include 它
   boards/common/board_common.h  与板型无关的外设参数（去抖/波特率/采样率…）+ 参数护栏
   boards/esp32s3_lucky/config.h 默认板（N16R8）引脚 + 冲突 static_assert
@@ -217,8 +227,14 @@ main/
   storage/sd_paths.{h,cc}   SD 路径/素材文件名纯函数（防穿越，可单测）
   page_mapping.{h,cc}       页码→DMX 基础映射（理论基准）
   page_adjust.{h,cc}        每页 int8 行程**偏移**（实际值 = clamp(基础+偏移, 0, 255)）
-  assets/spiffs_contents/   10 个页面（index/prizes/receipt/logo/calibrate/wifi/pages/sound/sdcard/**ir**）；
+  assets/spiffs_contents/   11 个页面（index/prizes/receipt/logo/calibrate/wifi/pages/sound/sdcard/**ir**/**tof**）；
                             ir.html 由 sound.html **机器派生**，ir.js 状态卡每秒轮询、参数框不覆盖编辑中的输入；demo.js 有 /api/ir mock
+                            **tof.html「红外测距」（2026-12-02）**：由 ir.html 机器派生（评审 `2026-12-02-tof-page` P1：派生必须带
+                            `</main>` 后的外壳块 lp-scrim/lp-mobile-nav/抽屉 + 页脚 #footerMode，否则 app.js 崩、底栏缺失）。
+                            tof.js **200 ms 轮询** GET /api/tof：大数字距离（有效/窗口内绿/无目标灰）+ canvas 曲线（环形 150 点=30 s，
+                            窗口带淡绿虚线、无目标断线画圈）+ **★触发闪动**（`status.count` 递增 → `.hit` 600 ms，会话计数独立累加）；
+                            参数 near/threshold/confirm/cooldown/trigger，校验=固件 TofParamsCheck。ir.html 的 TOF 卡已移除（单一入口）。
+                            demo.js 的 /api/tof mock 含动态距离序列（模拟 3 次下落）供离线演示
                             **UI v2「Lucky Studio」**（2026-10-26 起）：侧栏+顶栏+工作台
                             卡片布局，app.css 39KB 设计系统 + workspace/prizes/demo/
                             page-enhancements 四个脚本；demo.js 仅 ?demo=1 生效。
@@ -466,6 +482,16 @@ scripts/captive_portal_test.py  Captive Portal 探测路径 302 + DNS A/AAAA 应
 40. **派生页面机器生成 + 核对页面身份**（评审 47）：手敲长单行 HTML 必与模板不一致；由模板定点替换生成后，**面包屑/`<title>`/
     `data-page` 最易残留母页名**（真机截图抓到 ir.html 顶栏「音效」）。node 测试锁定：面包屑==h1、title 以 h1 开头、data-page==文件名；
     新页面还要插 10 页导航（锚点恰 1 次）、demo.js mock、三个校验脚本的页面清单。
+    **2026-12-02 补充（tof-page P1/P3）**：① 派生 = head + `<main>` **全部** + `</main>` 之后的**外壳块**（lp-scrim / lp-mobile-nav /
+    抽屉）+ `<footer class="lp-footer">`（含 `#footerMode`，app.js demo 模式直接写它）—— 缺外壳 = `Cannot set properties of null`
+    + 底栏缺失，**node 测试抓不到，只有 `mobile_layout_check.py` 能抓**；② 母页自身的 `class="on"` 不要删（app.js 的高亮是叠加
+    不是替代）；③ 断言"不再含某字符串"时排除 `toFixed`（`'tof' in s` 会误报）。
+41. **PowerShell 里不要写 `python -c "…"` 含正则/引号**：连续 3 次解析失败（`字符串中缺少终止符` / `UnexpectedToken`）。
+    一律写成 `.tmp_*.py` 文件再执行；用完删掉、不入库。
+42. **会让设备离开当前链路的请求，前端绝不能 `await` 它的响应**（wifi-connect-ux P6）：经 STA 访问时点「断开」，设备先断 STA
+    再回包，响应永远到不了浏览器 → `await fetch` 挂到 TCP 超时 20 s+，页面像卡死。正确做法：先显示"链路即将中断、请改用热点
+    192.168.4.1"的**吸顶横幅**（`position:fixed`，放在文档流里会落到视口外 top=1320px，用户看不见 —— P7），请求后台发出即可。
+    `is_visible()` ≠ 在视口内，断言要查 `getBoundingClientRect().top`。
 
 
 ---
@@ -475,7 +501,7 @@ scripts/captive_portal_test.py  Captive Portal 探测路径 302 + DNS A/AAAA 应
 | 层级 | 命令 | 通过标准 |
 |---|---|---|
 | 编译 | `bash scripts/build.sh s3`（Linux/macOS）· `scripts\build s3 build`（Windows，见 §六）；S3-ETH 变体 `scripts\build s3-eth build` | `Project build complete` |
-| 片上单测 | `cd test_apps && idf.py -B build -p $PORT flash` + 读串口；Windows：`test_apps\run_tests_win.py COM10`（用 IDF venv 的 python） | **全 PASS / 0 FAIL**，且**单次启动无重启**；当前基线 **373**（= 评审 45 的 354 + 评审 46 的 16 + 评审 47 的 3），数字不符必须停下核对 |
+| 片上单测 | `cd test_apps && idf.py -B build -p $PORT flash` + 读串口；Windows：`test_apps\run_tests_win.py COM10`（用 IDF venv 的 python） | **全 PASS / 0 FAIL**，且**单次启动无重启**；当前基线 **392**（= 评审 45 的 354 + 46 的 16 + 47 的 3 + 2026-12-02 TOF 15 + printer-probe 4），数字不符必须停下核对 |
 | HTTP 验收 | `python3 scripts/api_verify.py <设备IP>` | 全通过（含负例：坏 JSON→400、路径穿越→302）；**默认不出纸** |
 | 前端冒烟 | `python3 scripts/web_smoke.py <设备IP>` | 6 页面无 JS 异常 + 画布交互全通过 |
 | 前端纯逻辑 | `node scripts/wifi_connect_test.mjs && node scripts/net_setup_prompt_test.mjs` | 两份全 PASS（不需设备/浏览器；含页面接线断言） |
@@ -554,6 +580,12 @@ rstbtn       # 恢复按钮自检（长按阈值/当前电平/幽灵长按拒绝
 ir           # 红外避障物体计数：引脚/极性/当前电平/状态/计数/上次经过/近 1 秒边沿率/风暴；⚠=输入异常先查接线
 ir reset | ir debug on|off     # 计数清零 / 空隙毛刺明细
 irsim fast|glitch|gaps|chatter|slow|double|hold   # 注入模拟波形自检判定逻辑（期望 vs 实际；自检期间暂停真实中断）
+tof            # VL53L0X 落体检测：引脚/型号/预算/阈值/状态/计数/最近一帧(mm/状态/回波)/I2C 失败/栈余量
+tof stream on|off   # 真机标定：每帧打一行（mm/状态/回波/SPAD，触发强制关闭）；丢实物看是否 ≥3 帧跌破阈值
+tof reset | tof trigger on|off   # 计数清零 / 触发抽奖开关（落 NVS）
+tofsim drop|glitch|double|hold   # 注入帧序列自检判定逻辑（期望 vs 实际；期间真实中断暂停）
+penable on|off|auto   # 打印在位强制开/强制关/恢复自动重探（不支持状态查询的机型用 on）
+pstatus        # 含"在位=在线/探测中/无信号(已禁用)"与"无信号跳过 N 张"
 httptest [GET|POST|PUT|DELETE] <path>   # 板内自测；断开后唯一通道
 ```
 

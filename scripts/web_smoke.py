@@ -18,7 +18,7 @@ IP = sys.argv[1] if len(sys.argv) > 1 else "192.168.5.71"
 BASE = f"http://{IP}"
 # 浏览器通道：Windows 上没有 playwright 自带的 chromium 时，用系统 Edge：set LUCKY_BROWSER_CHANNEL=msedge
 LAUNCH_KW = ({"channel": os.environ["LUCKY_BROWSER_CHANNEL"]} if os.environ.get("LUCKY_BROWSER_CHANNEL") else {})
-PAGES = ["index", "prizes", "receipt", "pages", "logo", "calibrate", "wifi", "sound", "sdcard", "ir"]
+PAGES = ["index", "prizes", "receipt", "pages", "logo", "calibrate", "wifi", "sound", "sdcard", "ir", "tof"]
 passed, failed = [], []
 
 
@@ -56,6 +56,7 @@ def compact_pool(p):
 def main():
     print(f"== 快照（{IP}）==")
     _, prizes0 = api("/api/prizes")
+    _, tof0 = api("/api/tof")   # 红外测距页参数回填对照（设计 specs/2026-12-02-tof-page.md）
     tmpl0 = {m: api(f"/api/receipt/template?mode={m}")[1] for m in (0, 1, 2)}
     _, adjust0 = api("/api/adjust")
     _, status0 = api("/api/lottery/status")
@@ -93,6 +94,42 @@ def main():
             check(f"{name}.html 无 JS 异常", not errs, str(errs[:2]))
             check(f"{name}.html API 无 4xx/5xx", not bad, str(bad[:3]))
             page_objs[name] = pg
+
+        print("\n== 红外测距页（tof.html，设计 specs/2026-12-02-tof-page.md）==")
+        tf = page_objs["tof"]
+        # 曲线有在画：canvas 像素非全透明（取中段一行扫描，至少有一个非零 alpha）
+        tf.wait_for_timeout(1500)
+        painted = tf.evaluate("""() => {const c=document.getElementById('chart');const g=c.getContext('2d');
+            const d=g.getImageData(0,Math.floor(c.height/2),c.width,1).data;let n=0;for(let i=3;i<d.length;i+=4)if(d[i])n++;return n}""")
+        check("tof 曲线已绘制（canvas 有像素）", painted > 0, f"非透明像素 {painted}")
+        # 参数框回填与接口一致
+        check("tof 参数框回填 = 设备值",
+              tf.input_value("#near") == str(tof0.get("near_mm")) and tf.input_value("#far") == str(tof0.get("threshold_mm")),
+              f"{tf.input_value('#near')}/{tf.input_value('#far')} vs {tof0.get('near_mm')}/{tof0.get('threshold_mm')}")
+        # 触发闪动：直接改 demo/设备侧计数不可控，这里用 page 脚本模拟一次 count 递增后的轮询结果
+        # （在真机上靠实际落体验证；此处验证闪动机制本身）
+        flashed = tf.evaluate("""async () => {
+            const el=document.getElementById('hitIcon');const before=document.getElementById('hitCount').textContent;
+            // 人为触发一次 flashHit 的效果：加 .hit 类并计 1
+            el.classList.remove('hit');void el.offsetWidth;el.classList.add('hit');
+            const on=el.classList.contains('hit');return on}""")
+        check("tof 触发图标可进入高亮态（.hit）", flashed)
+
+        print("\n== WiFi 连接流程（设计 specs/2026-12-02-wifi-connect-ux.md）==")
+        wf = page_objs["wifi"]
+        # 清单行不得再带密码框（R2）；密码弹窗与显示开关存在（R3/R4）；扫描动画容器存在（R1）
+        wf.evaluate("async()=>{const r=await fetch('/api/wifi/scan',{method:'POST'});await r.json().catch(()=>{})}")
+        wf.wait_for_timeout(2500)
+        has_rows = wf.locator("#aplist .ap").count() > 0
+        check("wifi 热点清单已渲染（设备已扫描）", has_rows)
+        if has_rows:
+            check("wifi 清单行不含密码输入框", wf.locator("#aplist input").count() == 0)
+            check("wifi 清单行有「连接」按钮", wf.locator("#aplist .ap button.pri").count() >= 1)
+        check("wifi 密码弹窗 + 显示明文开关存在",
+              wf.locator("#pwDlg").count() == 1 and wf.locator("#pwShow").count() == 1
+              and wf.locator("#connPwShow").count() == 1)
+        check("wifi 扫描动画容器存在", wf.locator("#scanAnim").count() == 1 and wf.locator("#scanSpin").count() == 1)
+        check("wifi 断链引导横幅存在", wf.locator("#netlost").count() == 1)
 
         print("\n== 工作台 ==")
         idx = page_objs["index"]

@@ -26,6 +26,8 @@
 #include "lottery/prize_pool.h"
 #include "printer/gbk_encoder.h"
 #include "printer/printer_uart.h"
+#include "printer/printer_probe.h"
+#include "tof/tof_i2c_bus.h"
 #include "lottery/time_source.h"
 #include "wifi/wifi_config.h"
 #include "network/ethernet.h"
@@ -81,6 +83,44 @@ static const char* FlowName(int m) {
     }
 }
 
+// 在位状态名（pstatus / penable 共用）：present 1/0/-1 + 是否强制
+static const char* PresentName(int present, bool forced) {
+    switch (present) {
+        case 1: return forced ? "在线(强制)" : "在线";
+        case 0: return "探测中";
+        default: return forced ? "无信号(强制禁用)" : "无信号(已禁用)";
+    }
+}
+
+// penable —— 打印在位强制开关（设计 specs/2026-12-02-printer-presence.md §5）
+//   on   = 强制视为在线（不支持状态查询的机型用）；off = 强制禁用；auto = 清除强制并立即重探
+static void CmdPenable(const char* arg) {
+    auto& p = Application::GetInstance().printer();
+    auto& s = Settings::GetInstance();
+    if (strcmp(arg, "on") == 0) {
+        p.SetPresent(1, true);
+        s.set_printer_pres_force(1);
+        s.SaveSync();
+        printf("在位强制在线（已持久化，重启仍生效；不支持状态查询的机型用）\n");
+    } else if (strcmp(arg, "off") == 0) {
+        p.SetPresent(-1, true);
+        s.set_printer_pres_force(2);
+        s.SaveSync();
+        printf("在位强制禁用（已持久化）\n");
+    } else if (strcmp(arg, "auto") == 0) {
+        p.SetPresent(0, false);
+        s.set_printer_pres_force(0);
+        s.SaveSync();
+        p.ReprobeNow();
+        printf("已恢复自动探测（已持久化）\n");
+    } else {
+        printf("用法: penable on|off|auto   （当前: %s）\n", PresentName(p.present(), p.present_forced()));
+        return;
+    }
+    printf("在位: %s  打印%s\n", PresentName(p.present(), p.present_forced()),
+           p.printing_enabled() ? "启用" : "禁用");
+}
+
 static void CmdPstatus() {
     auto& p = Application::GetInstance().printer();
     int ok = 0, fail = 0;
@@ -88,6 +128,8 @@ static void CmdPstatus() {
     int tx = -1, rx = -1, fp = -1;
     printer_flow_t mode = PRINTER_FLOW_OFF;
     printer_uart_get_config(&tx, &rx, &fp, &mode);
+    printf("PRINTER 在位=%s 无信号跳过=%d 张%s\n", PresentName(p.present(), p.present_forced()),
+           p.skipped_no_printer(), p.printing_enabled() ? "" : "  ⚠ 打印功能已禁用");
     printf("PRINTER 纸=%s 缺纸跳过=%d 张\n",
            p.paper_out() ? "⚠ 缺纸" : "有纸", p.skipped_count());
     printf("PRINTER ready=%d fault=%d ok=%d fail=%d\n", p.IsReady(), p.Fault(), ok, fail);
@@ -113,7 +155,9 @@ static void CmdPprobe() {
     printer_uart_get_config(&tx0, &rx0, &fp0, &m0);
     printf("打印机探测（TX=G%d RX=G%d flow=%d）:\n", tx0, rx0, (int)m0);
     // kind: 0=DLE EOT 1（打印机状态） 1=GS r 1（纸传感器）
-    auto probe = [&](const char* name, const uint8_t* cmd, size_t n, int kind) {
+    probe::Probe verdicts[2] = {probe::Probe::kSilent, probe::Probe::kSilent};
+    int vi = 0;
+    auto probe_fn = [&](const char* name, const uint8_t* cmd, size_t n, int kind) {
         while (uart_read_bytes(PRINTER_UART_NUM, buf, sizeof(buf), 0) > 0) {}
         uart_write_bytes(PRINTER_UART_NUM, (const char*)cmd, n);
         uart_wait_tx_done(PRINTER_UART_NUM, pdMS_TO_TICKS(200));
@@ -122,6 +166,8 @@ static void CmdPprobe() {
         for (int i = 0; i < got; ++i) printf(" %02X", buf[i]);
         // 判定要严：真机状态应答是「1 字节」或很短的定长帧；
         // 悬空 RX 脚会读到大段重复噪声（真机踩坑：曾把噪声判成"打印机在线"）
+        // 口度与 printer_probe.h 一致（0 无应答 / 1～4 在线 / >4 线噪），这里再按同一函数判定
+        verdicts[vi++] = probe::Verdict(got);
         const char* verdict;
         if (got == 0) verdict = "  ❌ 无响应（打印机没接/没上电/RX 接错脚）";
         else if (got > 4) verdict = "  ⚠️ 疑似线噪（RX 脚悬空），不是打印机应答";
@@ -141,19 +187,34 @@ static void CmdPprobe() {
             }
         }
     };
-    probe("DLE EOT 1", kDleEot1, sizeof(kDleEot1), 0);
-    probe("GS r 1   ", kGsR1, sizeof(kGsR1), 1);
-    printf("提示: 先跑 ppins 确认三个脚有外部驱动（悬空=没接上）。\n"
+    probe_fn("DLE EOT 1", kDleEot1, sizeof(kDleEot1), 0);
+    probe_fn("GS r 1   ", kGsR1, sizeof(kGsR1), 1);
+    // 回写在位状态（手动探测 = 权威，清除 penable 强制态并持久化，否则下次重启又变回强制值）
+    const bool online = probe::Online(probe::Combine(verdicts[0], verdicts[1]));
+    p.SetPresent(online ? 1 : -1, false);
+    Settings::GetInstance().set_printer_pres_force(0);
+    Settings::GetInstance().SaveSync();
+    printf("在位判定: %s → 打印%s（已清除强制态）\n", PresentName(p.present(), false),
+           p.printing_enabled() ? "启用" : "禁用");
+    printf("提示: 先跑 ppins 确认脚上有外部驱动（悬空=没接上）。\n"
            "      再把 TX/RX 对调试 pswap，流控方向试 pflow rts / pflow cts。\n");
 }
 
-// ppins —— 决定性电平测量：判断打印机是否真的接在这三个脚上
+// ppins —— 决定性电平测量：判断打印机是否真的接在这几个脚上
+// ⚠ 测量脚按解析后的实际接线（NVS → 板级护栏），不再写死 G9/G10/G11：
+//   S3-ETH 上 G9~G11 是 W5500 的 RST/INT/MOSI，gpio_reset_pin 会把网口复位（2026-12-02 修正，同 pscan 的教训）
 static void CmdPpins() {
-    const int pins[] = {9, 10, 11};
-    const char* names[] = {"G9 (ESP32 TX)", "G10 (ESP32 RX)", "G11 (打印机 CTS)"};
-    printf("电平测量（H=高 L=低；「外部驱动」= 抗住内部上下拉）:\n");
-    printf("  %-20s %-6s %-6s %-6s %s\n", "引脚", "悬空", "上拉", "下拉", "判读");
+    auto& s = Settings::GetInstance();
+    const PrinterPins resolved = ResolvePrinterPins(s.printer_tx_pin(), s.printer_rx_pin(), s.printer_flow_pin());
+    const int pins[3] = {resolved.tx, resolved.rx, resolved.flow};
+    const char* names[3] = {"ESP32 TX", "ESP32 RX", "打印机 CTS"};
+    printf("电平测量（H=高 L=低；「外部驱动」= 抗住内部上下拉）：\n");
+    printf("  %-16s %-6s %-6s %-6s %s\n", "引脚", "悬空", "上拉", "下拉", "判读");
     for (int i = 0; i < 3; ++i) {
+        if (pins[i] < 0) {
+            printf("  G%-2d %-12s %s\n", pins[i], names[i], "（本板未配置该脚）");
+            continue;
+        }
         int lv[3];
         const gpio_pull_mode_t modes[3] = {GPIO_FLOATING, GPIO_PULLUP_ONLY, GPIO_PULLDOWN_ONLY};
         for (int m = 0; m < 3; ++m) {
@@ -166,11 +227,9 @@ static void CmdPpins() {
         const char* verdict = "悬空（无外部驱动）";
         if (lv[2] == 1) verdict = "外部驱动=高（有器件接着）";
         else if (lv[1] == 0) verdict = "外部驱动=低（有器件接着）";
-        printf("  %-20s %-6s %-6s %-6s %s\n", names[i], lv[0] ? "H" : "L", lv[1] ? "H" : "L",
+        printf("  G%-2d %-12s %-6s %-6s %-6s %s\n", pins[i], names[i], lv[0] ? "H" : "L", lv[1] ? "H" : "L",
                lv[2] ? "H" : "L", verdict);
     }
-    auto& s = Settings::GetInstance();
-    const PrinterPins resolved = ResolvePrinterPins(s.printer_tx_pin(), s.printer_rx_pin(), s.printer_flow_pin());
     printer_uart_set_pins(resolved.tx, resolved.rx);
     printf("说明: 打印机 TX 脚应见「外部驱动=高」(UART 空闲高)。\n");
 }
@@ -183,6 +242,7 @@ static void CmdPscan() {
     int found = 0;
     for (int i = 0; i < n; ++i) {
         const int pin = kBoardScanCandidates[i];
+        if (pin < 0) continue;   // 表里 -1 = 本板没有可安全扫描的脚（S3-ETH：13 个可用脚全分配了）
         int lv[3];
         const gpio_pull_mode_t modes[3] = {GPIO_FLOATING, GPIO_PULLUP_ONLY, GPIO_PULLDOWN_ONLY};
         for (int m = 0; m < 3; ++m) {
@@ -272,6 +332,10 @@ static void CmdPflow(const char* arg) {
     }
     auto& s = Settings::GetInstance();
     const PrinterPins pins = ResolvePrinterPins(s.printer_tx_pin(), s.printer_rx_pin(), s.printer_flow_pin());
+    if (mode != PRINTER_FLOW_OFF && pins.flow < 0) {
+        printf("本板未配置打印机流控脚（S3-ETH 的 G38 已给 TOF 中断，PRINTER_FLOW_PIN=-1），只能 pflow off\n");
+        return;
+    }
     esp_err_t err = printer_uart_set_flow(pins.flow, (printer_flow_t)mode);
     if (err == ESP_OK) {
         s.set_printer_flow_mode(mode);
@@ -696,6 +760,433 @@ static void CmdRstBtn() {
 
 // ir [reset | debug on|off] —— 红外避障物体经过计数：状态/统计/接线自检
 // 当前电平用于现场核对极性：遮挡=低时，光束畅通应读到 1；若畅通时读到 0 说明极性反了或模块未接好。
+// 软件 I2C（约 10 kHz，开漏 + 内部上拉）只做地址探测：START + addr<<1 + ACK + STOP。
+// 用来区分"硬件 I2C 100 kHz 下边沿太慢/信号完整性差"与"从机真的不应答"。
+static bool BitBangProbe(int sda, int scl, uint8_t addr7) {
+    gpio_config_t io = {};
+    io.pin_bit_mask = (1ULL << sda) | (1ULL << scl);
+    io.mode = GPIO_MODE_INPUT_OUTPUT_OD;
+    io.pull_up_en = GPIO_PULLUP_ENABLE;
+    io.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    gpio_config(&io);
+    const auto dly = [] { esp_rom_delay_us(50); };   // 半周期 50 µs ≈ 10 kHz
+    const auto sda_set = [sda](int v) { gpio_set_level(static_cast<gpio_num_t>(sda), v); };
+    const auto scl_set = [scl](int v) { gpio_set_level(static_cast<gpio_num_t>(scl), v); };
+    sda_set(1);
+    scl_set(1);
+    dly();
+    sda_set(0);   // START：SCL 高时 SDA 下降
+    dly();
+    scl_set(0);
+    dly();
+    const uint8_t b = static_cast<uint8_t>(addr7 << 1);   // 写
+    for (int i = 7; i >= 0; --i) {
+        sda_set((b >> i) & 1);
+        dly();
+        scl_set(1);
+        dly();
+        scl_set(0);
+        dly();
+    }
+    sda_set(1);   // 释放 SDA 等 ACK
+    dly();
+    scl_set(1);
+    dly();
+    const int ack = gpio_get_level(static_cast<gpio_num_t>(sda));   // 0 = ACK
+    scl_set(0);
+    dly();
+    sda_set(0);   // STOP：SCL 高时 SDA 上升
+    dly();
+    scl_set(1);
+    dly();
+    sda_set(1);
+    dly();
+    gpio_reset_pin(static_cast<gpio_num_t>(sda));
+    gpio_reset_pin(static_cast<gpio_num_t>(scl));
+    return ack == 0;
+}
+
+// tof scan —— I2C 诊断（TOF 未就绪时用）：正接/交换各探 0x29 + 全地址扫描，
+// 一次区分「没供电 / SDA-SCL 接反 / 模块地址不是 0x29」。类比 pscan，但走 I2C。
+static void CmdTofScan() {
+    if (tof_i2c::Ready()) {
+        TofSensor* t = Application::GetInstance().tof_sensor();
+        printf("I2C 总线已被 TOF 驱动占用（%s），先重启再 scan\n", t && t->ready() ? "已就绪" : "启动中");
+        return;
+    }
+    // 先测线路电平（ppins 式）：模块在且有 10k 上拉时「悬空」应读到高；线没接实则悬空为低/飘
+    auto level_of = [](int pin, const char* name) {
+        gpio_reset_pin(static_cast<gpio_num_t>(pin));
+        gpio_set_direction(static_cast<gpio_num_t>(pin), GPIO_MODE_INPUT);
+        gpio_set_pull_mode(static_cast<gpio_num_t>(pin), GPIO_FLOATING);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        const int fl = gpio_get_level(static_cast<gpio_num_t>(pin));
+        gpio_set_pull_mode(static_cast<gpio_num_t>(pin), GPIO_PULLUP_ONLY);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        const int pu = gpio_get_level(static_cast<gpio_num_t>(pin));
+        gpio_set_pull_mode(static_cast<gpio_num_t>(pin), GPIO_PULLDOWN_ONLY);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        const int pd = gpio_get_level(static_cast<gpio_num_t>(pin));
+        gpio_set_pull_mode(static_cast<gpio_num_t>(pin), GPIO_FLOATING);
+        printf("  %s(G%d): 悬空=%s 上拉=%s 下拉=%s → %s\n", name, pin, fl ? "H" : "L", pu ? "H" : "L",
+               pd ? "H" : "L", fl ? "读到高（有外部上拉，模块可能接着）" : "读到低/飘（线没接实或模块没供电）");
+    };
+    // 自驱回读：驱 0 后回读自己应为 L、驱 1 应为 H（验证引脚输出通路真的在工作；被外力强拉/驱动失效会异常）
+    auto drive_readback = [](int pin, const char* name) {
+        gpio_reset_pin(static_cast<gpio_num_t>(pin));
+        gpio_set_direction(static_cast<gpio_num_t>(pin), GPIO_MODE_INPUT_OUTPUT);   // 必须保留输入通路才能回读
+        gpio_set_level(static_cast<gpio_num_t>(pin), 0);
+        vTaskDelay(pdMS_TO_TICKS(2));
+        const int low = gpio_get_level(static_cast<gpio_num_t>(pin));
+        gpio_set_level(static_cast<gpio_num_t>(pin), 1);
+        vTaskDelay(pdMS_TO_TICKS(2));
+        const int high = gpio_get_level(static_cast<gpio_num_t>(pin));
+        gpio_reset_pin(static_cast<gpio_num_t>(pin));
+        printf("  自驱回读 %s(G%d): 驱0→%s 驱1→%s %s\n", name, pin, low ? "H" : "L", high ? "H" : "L",
+               (low == 0 && high == 1) ? "正常" : "⚠ 引脚被外力强拉或驱动失效");
+    };
+    printf("引脚自检：\n");
+    drive_readback((int)TOF_I2C_SDA_GPIO, "SDA");
+    drive_readback((int)TOF_I2C_SCL_GPIO, "SCL");
+    if (TOF_INT_GPIO >= 0) drive_readback((int)TOF_INT_GPIO, "INT");
+    printf("线路电平：\n");
+    level_of((int)TOF_I2C_SDA_GPIO, "SDA");
+    level_of((int)TOF_I2C_SCL_GPIO, "SCL");
+    // 短路检测：拉低一根线，看另一根是否跟着低（读到低 = 两线短接；I2C 必然失败）
+    auto short_test = [](int drive_pin, int read_pin) {
+        gpio_reset_pin(static_cast<gpio_num_t>(drive_pin));
+        gpio_set_direction(static_cast<gpio_num_t>(drive_pin), GPIO_MODE_OUTPUT);
+        gpio_set_level(static_cast<gpio_num_t>(drive_pin), 0);
+        gpio_reset_pin(static_cast<gpio_num_t>(read_pin));
+        gpio_set_direction(static_cast<gpio_num_t>(read_pin), GPIO_MODE_INPUT);
+        gpio_set_pull_mode(static_cast<gpio_num_t>(read_pin), GPIO_PULLUP_ONLY);
+        vTaskDelay(pdMS_TO_TICKS(3));
+        const int lv = gpio_get_level(static_cast<gpio_num_t>(read_pin));
+        gpio_reset_pin(static_cast<gpio_num_t>(drive_pin));
+        gpio_reset_pin(static_cast<gpio_num_t>(read_pin));
+        return lv;
+    };
+    const int sda_low_scl = short_test((int)TOF_I2C_SDA_GPIO, (int)TOF_I2C_SCL_GPIO);
+    const int scl_low_sda = short_test((int)TOF_I2C_SCL_GPIO, (int)TOF_I2C_SDA_GPIO);
+    printf("短路检测: 拉低SDA→SCL=%s  拉低SCL→SDA=%s → %s\n", sda_low_scl ? "H" : "L",
+           scl_low_sda ? "H" : "L",
+           (sda_low_scl && scl_low_sda) ? "两条线独立（正常）" : "⚠ 两线短接（查接线/焊点）");
+    // 软件 I2C 慢速探测：验证"信号完整性/边沿慢"假设（10 kHz 能 ACK = 硬件 I2C 100 kHz 太勉强）
+    printf("软件 I2C(10kHz) 探测 0x29: 正接=%s  交换=%s\n",
+           BitBangProbe((int)TOF_I2C_SDA_GPIO, (int)TOF_I2C_SCL_GPIO, TOF_I2C_ADDR) ? "✅ ACK" : "无应答",
+           BitBangProbe((int)TOF_I2C_SCL_GPIO, (int)TOF_I2C_SDA_GPIO, TOF_I2C_ADDR) ? "✅ ACK" : "无应答");
+    struct Pair {
+        int sda, scl;
+        const char* label;
+    };
+    const Pair pairs[] = {{(int)TOF_I2C_SDA_GPIO, (int)TOF_I2C_SCL_GPIO, "正接"},
+                          {(int)TOF_I2C_SCL_GPIO, (int)TOF_I2C_SDA_GPIO, "交换 SDA/SCL"}};
+    for (const auto& pr : pairs) {
+        esp_err_t e = tof_i2c::OpenBus(pr.sda, pr.scl, TOF_I2C_HZ);
+        if (e != ESP_OK) {
+            printf("  %s: 建总线失败 %s\n", pr.label, esp_err_to_name(e));
+            continue;
+        }
+        const bool ok29 = tof_i2c::Probe(TOF_I2C_ADDR) == ESP_OK;
+        printf("  %s: SDA=G%d SCL=G%d → 0x%02X %s\n", pr.label, pr.sda, pr.scl, TOF_I2C_ADDR,
+               ok29 ? "✅ 有应答（就是它！）" : "无应答");
+        // 原始寄存器读：确认 0xC0 型号/0xC1 版本/0xC2 模块类型（区分"总线/速率问题"与"芯片不是 VL53L0X"）
+        if (ok29) {
+            i2c_master_dev_handle_t dev = nullptr;
+            if (tof_i2c::AddDevice(TOF_I2C_ADDR, TOF_I2C_HZ, &dev) == ESP_OK) {
+                uint8_t model = 0, rev = 0, modtype = 0;
+                uint8_t r0 = 0xC0, r1 = 0xC1, r2 = 0xC2;
+                tof_i2c::WriteRead(dev, &r0, 1, &model, 1);
+                tof_i2c::WriteRead(dev, &r1, 1, &rev, 1);
+                tof_i2c::WriteRead(dev, &r2, 1, &modtype, 1);
+                tof_i2c::RemoveDevice(dev);
+                printf("    寄存器: MODEL_ID(0xC0)=0x%02X  REV(0xC1)=0x%02X  TYPE(0xC2)=0x%02X（0xEE = VL53L0X）\n",
+                       model, rev, modtype);
+            }
+        }
+        // 连探 3 次：区分"总线创建后第一次事务失败"（第 2/3 次应答）与"总线真不通"（全无应答）
+        for (int k = 0; k < 3; ++k) {
+            printf("    连探 %d/3: %s\n", k + 1,
+                   tof_i2c::Probe(TOF_I2C_ADDR) == ESP_OK ? "✅ 有应答" : "无应答");
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (!ok29) {
+            printf("    全地址扫描(0x08~0x77): ");
+            bool any = false;
+            for (int a = 0x08; a <= 0x77; ++a) {
+                if (tof_i2c::Probe((uint8_t)a) == ESP_OK) {
+                    printf("0x%02X ", a);
+                    any = true;
+                }
+            }
+            printf("%s\n", any ? "" : "（没有任何 I2C 设备 → 查 VIN/GND 供电与接线）");
+        }
+        tof_i2c::CloseBus();
+    }
+}
+
+// tof xshut —— 用 XSHUT（G18）硬复位传感器后再探 0x29：验证 XSHUT 接线/复位有效性
+static void CmdTofXshut() {
+    volatile int xshut_pin = TOF_XSHUT_GPIO;   // volatile：避免 -1 参与常量移位（-Wshift-count-negative）
+    if (xshut_pin < 0) {
+        printf("本板未接 TOF XSHUT（TOF_XSHUT_GPIO=-1；S3-ETH 的 G18 是 485 RO，不可用）\n");
+        return;
+    }
+    if (tof_i2c::Ready()) {
+        printf("I2C 总线被 TOF 驱动占用，先重启再试\n");
+        return;
+    }
+    gpio_config_t io = {};
+    io.pin_bit_mask = 1ULL << xshut_pin;
+    io.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&io);
+    printf("XSHUT(G%d) 复位前电平=%d → 拉低 15 ms …\n", (int)TOF_XSHUT_GPIO,
+           gpio_get_level(static_cast<gpio_num_t>(TOF_XSHUT_GPIO)));
+    gpio_set_level(static_cast<gpio_num_t>(TOF_XSHUT_GPIO), 0);
+    vTaskDelay(pdMS_TO_TICKS(15));
+    gpio_set_level(static_cast<gpio_num_t>(TOF_XSHUT_GPIO), 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    printf("XSHUT 已释放（电平=%d），探测 0x29 …\n", gpio_get_level(static_cast<gpio_num_t>(TOF_XSHUT_GPIO)));
+    esp_err_t e = tof_i2c::OpenBus(TOF_I2C_SDA_GPIO, TOF_I2C_SCL_GPIO, TOF_I2C_HZ);
+    if (e != ESP_OK) {
+        printf("建总线失败 %s\n", esp_err_to_name(e));
+        return;
+    }
+    const bool ack = tof_i2c::Probe(TOF_I2C_ADDR) == ESP_OK;
+    uint8_t reg = 0xC0, model = 0;
+    i2c_master_dev_handle_t dev = nullptr;
+    if (ack && tof_i2c::AddDevice(TOF_I2C_ADDR, TOF_I2C_HZ, &dev) == ESP_OK) {
+        tof_i2c::WriteRead(dev, &reg, 1, &model, 1);
+        tof_i2c::RemoveDevice(dev);
+    }
+    tof_i2c::CloseBus();
+    printf("结果：0x%02X %s，型号 0x%02X（0xEE=VL53L0X）\n", TOF_I2C_ADDR, ack ? "✅ ACK" : "无应答", model);
+    if (!ack) printf("→ XSHUT 没接到 G18 / 模块供电断 / 模块坏\n");
+}
+
+// tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] —— 现场调参（落 NVS，立即生效）
+static void CmdTofSet(const char* arg) {
+    TofSensor* tof = Application::GetInstance().tof_sensor();
+    if (tof == nullptr || !tof->ready()) {
+        printf("TOF 未就绪\n");
+        return;
+    }
+    int near = 0, far = 0, frames = 0, cool = 0, trig = -1;
+    const int n = sscanf(arg, "%d %d %d %d %d", &near, &far, &frames, &cool, &trig);
+    if (n < 4) {
+        printf("用法: tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发]\n");
+        printf("  当前 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 触发=%d\n", tof->Params().near_mm,
+               tof->Params().threshold_mm, tof->Params().confirm_frames, tof->Params().cooldown_ms,
+               tof->Params().trigger ? 1 : 0);
+        return;
+    }
+    auto& s = Settings::GetInstance();
+    TofFallParams p = tof->Params();
+    p.near_mm = near;
+    p.threshold_mm = far;
+    p.confirm_frames = frames;
+    p.cooldown_ms = cool;
+    if (trig >= 0) p.trigger = trig != 0;
+    if (!tof->ApplyParams(p)) {
+        printf("参数非法（窗口须 0≤内<外≤2000 mm、帧数 1~10、冷却 0~60000 ms）\n");
+        return;
+    }
+    s.set_tof_near_mm(p.near_mm);
+    s.set_tof_thr_mm(p.threshold_mm);
+    s.set_tof_confirm(p.confirm_frames);
+    s.set_tof_cool_ms(p.cooldown_ms);
+    s.set_tof_trigger(p.trigger ? 1 : 0);
+    s.SaveSync();
+    printf("已应用并保存: 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 触发=%s\n", p.near_mm, p.threshold_mm,
+           p.confirm_frames, p.cooldown_ms, p.trigger ? "开" : "关");
+}
+
+// tof —— VL53L0X 落体检测：状态 / tof stream on|off（真机标定）/ tof reset / tof trigger on|off
+static void CmdTof(const char* arg) {
+    TofSensor* tof = Application::GetInstance().tof_sensor();
+    if (strncmp(arg, "scan", 4) == 0) {
+        CmdTofScan();
+        return;
+    }
+    if (strncmp(arg, "xshut", 5) == 0) {
+        CmdTofXshut();
+        return;
+    }
+    if (strncmp(arg, "set", 3) == 0) {
+        CmdTofSet(arg + 3);
+        return;
+    }
+    if (strncmp(arg, "stream", 6) == 0) {
+        if (tof == nullptr || !tof->ready()) {
+            printf("TOF 未就绪（看启动日志 TofFall）\n");
+            return;
+        }
+        const bool on = (strstr(arg, "off") == nullptr);
+        printf("%s", on ? "流式模式：每帧打一行 t/mm/状态/回波/SPAD，触发强制关闭。丢实物看连续 ≥3 帧跌破阈值 → 再定阈值。\n"
+                        : "回到阈值中断模式。\n");
+        tof->SetStream(on);
+        return;
+    }
+    if (strncmp(arg, "reset", 5) == 0) {
+        if (tof == nullptr || !tof->ready()) {
+            printf("TOF 未就绪（看启动日志 TofFall）\n");
+            return;
+        }
+        tof->ResetCounter();
+        printf("TOF 计数已清零（进行中的下落不打断）\n");
+        return;
+    }
+    if (strncmp(arg, "trigger", 7) == 0) {
+        auto& s = Settings::GetInstance();
+        int trig = s.tof_trigger();
+        if (strstr(arg, "on") != nullptr) {
+            trig = 1;
+        } else if (strstr(arg, "off") != nullptr) {
+            trig = 0;
+        } else {
+            printf("用法: tof trigger on|off   （当前: %s）\n", trig ? "开" : "关");
+            return;
+        }
+        if (tof != nullptr && tof->ready()) {
+            TofFallParams p = tof->Params();
+            p.trigger = trig != 0;
+            if (!tof->ApplyParams(p)) {
+                printf("应用失败（看 TofFall 日志）\n");
+                return;
+            }
+        }
+        s.set_tof_trigger(trig);
+        s.SaveSync();
+        printf("TOF 触发抽奖已%s并持久化%s\n", trig ? "开" : "关",
+               trig ? "（⚠ 落体会翻页+出票；守卫：开机 3 s / 连续 N 帧 / 冷却）" : "");
+        return;
+    }
+    if (tof == nullptr) {
+        printf("TOF 未启动（看启动日志 TofFall；不影响抽奖/打印）\n");
+        return;
+    }
+    const TofSensor::TofStatus st = tof->Status();
+    const TofFallSnapshot& p = st.pass;
+    if (!st.ready) {
+        printf("TOF 未就绪%s：SDA=G%d SCL=G%d INT=G%d，I2C 失败累计 %lld（查接线/供电/地址 0x29；看启动日志 TofFall）\n",
+               st.degraded ? "（运行中降级）" : "", st.sda, st.scl, st.pin_int, (long long)st.i2c_errors);
+        return;
+    }
+    printf("TOF: SDA=G%d SCL=G%d INT=G%d(电平 %d)  型号 0x%02X rev %d.%d  预算 %d µs%s\n", st.sda, st.scl,
+           st.pin_int, st.int_level, st.model_id, st.rev_major, st.rev_minor, TOF_TIMING_BUDGET_US,
+           st.stream ? "  【流式模式：每帧打日志，触发关闭】" : "");
+    const bool custom = st.params.near_mm != TOF_NEAR_MM || st.params.threshold_mm != TOF_THRESHOLD_MM ||
+                        st.params.confirm_frames != TOF_CONFIRM_FRAMES ||
+                        st.params.cooldown_ms != TOF_COOLDOWN_MS;
+    printf("  参数: 窗口 %d~%d mm%s  连续 %d 帧  冷却 %d ms  触发=%s\n", st.params.near_mm,
+           st.params.threshold_mm, custom ? "（已自定义）" : "", st.params.confirm_frames, st.params.cooldown_ms,
+           st.params.trigger ? "开" : "关");
+    if (custom) {
+        printf("        出厂 %d~%d mm / %d 帧 / %d ms；网页「红外计数」TOF 卡或 tof set 可改\n", TOF_NEAR_MM,
+               TOF_THRESHOLD_MM, TOF_CONFIRM_FRAMES, TOF_COOLDOWN_MS);
+    }
+    printf("  状态=%s  计数=%lld  已结束=%lld  待确认帧=%d  本次下落帧=%lld  毛刺=%lld  冷却抑制=%lld  帧总数=%lld  中断=%lld\n",
+           TofFallStateName(p.state), (long long)p.count, (long long)p.passes_ended, p.confirm_seen,
+           (long long)p.in_fall_frames, (long long)p.glitches, (long long)p.suppressed, (long long)st.frames,
+           (long long)st.interrupts);
+    printf("  最近一帧: %d mm  %s  回波 %.2f Mcps  环境 %.2f Mcps  SPAD %d%s\n", st.last_mm,
+           st.last_status < 0 ? "未读" : (st.last_valid ? "有效" : "无效（无目标/超量程）"),
+           (double)st.last_sig_mcps, (double)st.last_amb_mcps, st.last_spads,
+           (st.last_valid && st.last_mm < st.params.threshold_mm) ? "  ← 在阈值区内" : "");
+    if (p.last_start_us >= 0) {
+        printf("  上次下落: 开机 %lld.%03lld s 起，%d 帧，首帧 %d mm 最近 %d mm，历时 %lld ms\n",
+               (long long)(p.last_start_us / 1000000), (long long)((p.last_start_us / 1000) % 1000), p.last_frames,
+               p.last_first_mm, p.last_min_mm, (long long)(p.last_duration_us / 1000));
+    } else {
+        printf("  上次下落: 尚无\n");
+    }
+    printf("  I2C 失败累计=%lld  队列溢出=%lld  任务栈余量=%u B%s\n", (long long)st.i2c_errors,
+           (long long)st.queue_overflow, st.stack_high_water, st.queue_overflow ? "（>0：任务被卡）" : "");
+    printf("  队列待处理=%d  任务状态=%d（0=运行 1=就绪 2=阻塞 3=挂起 4=已删）\n", st.queue_waiting, st.task_state);
+    printf("  用法: tof stream on|off（真机标定）| tof reset | tof trigger on|off | tof scan（I2C 诊断）\n");
+    printf("        tofsim drop|glitch|double|hold（注入模拟帧序列自检计数逻辑，不接模块也能验）\n");
+}
+
+// tofsim <波形> —— 往**与 ISR 同一条队列**注入模拟帧序列（20 ms 一帧），不接模块也能验证判定逻辑。
+// 自检期间真实中断暂停、触发强制关闭。每项打印「期望 vs 实际」；期望值见设计 specs/2026-12-02-vl53l0x-tof.md §8。
+static void CmdTofSim(const char* arg) {
+    TofSensor* tof = Application::GetInstance().tof_sensor();
+    if (tof == nullptr || !tof->ready()) {
+        printf("TOF 未就绪（看启动日志 TofFall）\n");
+        return;
+    }
+    struct Wave {
+        const char* name;
+        const char* desc;
+        int expect_count;
+        int expect_glitches;
+        int expect_suppressed;   // 冷却 > 0 时
+    };
+    static const Wave waves[] = {
+        {"drop", "N 帧 below（200→150 mm）@20 ms，然后静默 → 一次下落", 1, 0, 0},
+        {"glitch", "1 帧 below + 1 帧 above(400 mm) → 毛刺", 0, 1, 0},
+        {"double", "两次下落间隔 ≈ 0.3 s（< 冷却）→ 计 2、第二次触发被抑制", 2, 0, 1},
+        {"hold", "N+6 帧 below 持续 → 只计 1 次", 1, 0, 0},
+    };
+    const Wave* w = nullptr;
+    for (const auto& x : waves) {
+        if (strcmp(arg, x.name) == 0) w = &x;
+    }
+    if (w == nullptr) {
+        printf("用法: tofsim <波形>（当前参数：连续 %d 帧 / 冷却 %d ms）：\n", tof->Params().confirm_frames,
+               tof->Params().cooldown_ms);
+        for (const auto& x : waves) printf("  tofsim %-7s %s → 期望计数 +%d\n", x.name, x.desc, x.expect_count);
+        return;
+    }
+    const TofSensor::TofStatus pre = tof->Status();
+    const int confirm = pre.params.confirm_frames;
+    const int n = confirm + 2 > 4 ? confirm + 2 : 4;   // below 帧数：至少 4，且比确认帧数多 2
+    const int expect_suppressed = pre.params.cooldown_ms > 0 ? w->expect_suppressed : 0;
+    auto frame = [tof](int mm, bool valid) {
+        tof->InjectFrame(mm, valid);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    };
+    auto silent = [](int ms) { vTaskDelay(pdMS_TO_TICKS(ms)); };
+    auto fall = [&](int base_mm) {
+        for (int i = 0; i < n; ++i) frame(base_mm - i * 10, true);
+    };
+
+    printf("tofsim %s：%s（注入中…，真实中断已暂停）\n", w->name, w->desc);
+    // 夹具纪律：上一次（现实/自检）可能正在冷却期，会串扰本波形的期望值 → 先等冷却过去再注入
+    if (pre.params.cooldown_ms > 0) {
+        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(pre.params.cooldown_ms) + 300));
+    }
+    if (!tof->BeginInjection()) {
+        printf("tofsim 正在进行中\n");
+        return;
+    }
+    if (strcmp(w->name, "drop") == 0) {
+        fall(200);
+        silent(120);
+    } else if (strcmp(w->name, "glitch") == 0) {
+        frame(200, true);
+        frame(400, true);
+        silent(20);
+    } else if (strcmp(w->name, "double") == 0) {
+        fall(200);
+        silent(150);
+        fall(200);
+        silent(120);
+    } else {   // hold
+        fall(150);
+        for (int i = 0; i < 6; ++i) frame(150, true);
+        silent(120);
+    }
+    tof->EndInjection();
+    const TofSensor::TofStatus post = tof->Status();
+    const long long dc = (long long)post.pass.count - (long long)pre.pass.count;
+    const long long dg = (long long)post.pass.glitches - (long long)pre.pass.glitches;
+    const long long ds = (long long)post.pass.suppressed - (long long)pre.pass.suppressed;
+    const bool ok = dc == w->expect_count && dg == w->expect_glitches && ds == expect_suppressed;
+    printf("期望: 计数 +%d  毛刺 +%d  抑制 +%d\n实际: 计数 +%lld  毛刺 +%lld  抑制 +%lld  → %s\n", w->expect_count,
+           w->expect_glitches, expect_suppressed, dc, dg, ds, ok ? "✓ 符合" : "✗ 不符（看上方 TofFall 日志）");
+}
+
 static void CmdIr(const char* arg) {
     IrSensor* ir = Application::GetInstance().ir_sensor();
     if (ir == nullptr || !ir->ready()) {
@@ -1008,18 +1499,20 @@ static void ProcessLine(char* line) {
 
         if (strcmp(line, "help") == 0) {
             printf("draw|ptest|pstatus|pdump|preceipt [win|lose|<页码>]|prizes|gbtest <中文>\n"
-                   "pflow off|cts|rts|both  pswap  pprobe  ppins  pscan\n"
+                   "pflow off|cts|rts|both  pswap  pprobe  ppins  pscan  penable on|off|auto\n"
                    "ptmpl <json>  pdemo 1|2|3  ptime <epoch>  wifi [scan|set|off]\n"
                    "httptest [GET|POST|PUT|DELETE] [path]  （板内自测 WebServer）\n"
                    "netcfg  （网络负载配置 + 内存余量）  wstat  （WiFi 驱动收发/丢包统计）\n"
                    "ir  （红外避障物体计数：状态/统计；ir reset 清零；ir debug on|off 明细）\n"
                    "irsim fast|glitch|gaps|chatter|slow|double|hold  （注入模拟波形自检计数逻辑）\n"
+                   "tof [stream on|off|reset|trigger on|off|scan]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
                    "sndplay  sndwin  sndlose  sndtest [Hz] [ms]  sndvol <1-100>\n");
         } else if (strcmp(line, "draw") == 0) CmdDraw();
         else if (strcmp(line, "psample") == 0) CmdPsample();
         else if (strcmp(line, "ptest") == 0) CmdPtest();
         else if (strcmp(line, "pstatus") == 0) CmdPstatus();
         else if (strcmp(line, "pprobe") == 0) CmdPprobe();
+        else if (strncmp(line, "penable", 7) == 0) CmdPenable(line[7] ? line + 8 : "");
         else if (strcmp(line, "ppins") == 0) CmdPpins();
         else if (strcmp(line, "pscan") == 0) CmdPscan();
         else if (strcmp(line, "pdump") == 0) CmdPdump();
@@ -1048,6 +1541,8 @@ static void ProcessLine(char* line) {
         else if (strncmp(line, "rstmon", 6) == 0) CmdRstMon(line[6] ? line + 7 : "");
         else if (strncmp(line, "irsim", 5) == 0) CmdIrSim(line[5] ? line + 6 : "");   // 必须排在 "ir" 之前
         else if (strncmp(line, "ir", 2) == 0) CmdIr(line[2] ? line + 3 : "");
+        else if (strncmp(line, "tofsim", 6) == 0) CmdTofSim(line[6] ? line + 7 : "");  // 必须排在 "tof" 之前
+        else if (strncmp(line, "tof", 3) == 0) CmdTof(line[3] ? line + 4 : "");
         else if (strncmp(line, "httptest", 8) == 0) CmdHttpTest(line[8] ? line + 9 : "");
         else if (strncmp(line, "pbg", 3) == 0) CmdBgTest(line[3] ? line + 4 : "");
         else if (strcmp(line, "prizes") == 0) CmdPrizes();
