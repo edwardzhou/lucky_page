@@ -1,0 +1,671 @@
+// TofSensor 实现 —— 见 tof_sensor.h。ST API 调用顺序对齐 Adafruit_VL53L0X::begin() + configSensor(HIGH_SPEED)；
+// 平台契约见 ../vl53l0x_platform.cc；API 行为核对结论见 vl53l0x_api/README.md。
+#include "tof/tof_sensor.h"
+
+#include <inttypes.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "tof/tof_i2c_bus.h"
+#include "vl53l0x_api.h"
+#include "vl53l0x_platform.h"
+
+// 日志 TAG 与 kLogTag 同源（串口 `tof debug` 用 esp_log_level_set(kLogTag) 切级别）
+#define TAG TofSensor::kLogTag
+
+namespace {
+
+// Adafruit configSensor(VL53L0X_SENSE_HIGH_SPEED) 的门限（FixPoint1616 = 值 × 65536）
+// 回波率门限：Adafruit 默认 0.25 Mcps，但 2026-12-02 真机在 20~50 cm 对小物体（钥匙/瓶盖）实测回波只有
+// 0.1~0.3 Mcps → 大量有效距离被判"无目标"（返回 0/8191）。降到 0.1 Mcps 换检出率（σ 门限保持 32 mm 防跳点）
+constexpr FixPoint1616_t kSignalRateMinFp = 6554;     // 回波 ≥ 0.1 Mcps
+constexpr FixPoint1616_t kSigmaMaxFp = 32u << 16;     // σ ≤ 32 mm
+const char* RangeStatusName(int s) {
+    switch (s) {
+        case 0: return "有效";
+        case 1: return "SIG_FAIL 回波弱";
+        case 2: return "SIG_FAIL 环境光强";
+        case 3: return "MIN_RANGE 过近";
+        case 4: return "PHASE_OUT_OF_BOUNDS";
+        case 5: return "SIG_FAIL(硬件)";
+        case 6: return "WRAP_AROUND_CHECK_FAIL";
+        default: return "未知";
+    }
+}
+
+/// ST API 一步调用：失败打 W（含步骤名）并原样返回错误码 —— 供 Start 的链式检查使用
+VL53L0X_Error Step(const char* name, VL53L0X_Error st) {
+    if (st != VL53L0X_ERROR_NONE) {
+        ESP_LOGW(TofSensor::kLogTag, "VL53L0X %s 失败（错误码 %d）", name, static_cast<int>(st));
+    }
+    return st;
+}
+
+}  // namespace
+
+/// ST API 的设备句柄 + I2C 设备句柄（堆分配：VL53L0X_Dev_t 含 LLData，数百字节，不放任务栈）
+struct TofSensor::Impl {
+    VL53L0X_Dev_t dev{};
+    i2c_master_dev_handle_t i2c = nullptr;
+    VL53L0X_DeviceInfo_t info{};
+    bool measuring = false;
+};
+
+// ============================================================================
+// ISR：只做时间戳 + 入队（ISR 里不判定、不打日志、不做 I2C）
+// ============================================================================
+void IRAM_ATTR TofSensor::Isr(void* arg) {
+    auto* self = static_cast<TofSensor*>(arg);
+    const int64_t now = esp_timer_get_time();
+    self->interrupts_.fetch_add(1, std::memory_order_relaxed);
+    self->int_level_.store(gpio_get_level(TOF_INT_GPIO), std::memory_order_relaxed);
+    Edge e{};
+    e.t_us = now;
+    e.kind = 0;
+    BaseType_t woken = pdFALSE;
+    if (xQueueSendFromISR(self->queue_, &e, &woken) != pdTRUE) {
+        self->overflow_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (woken == pdTRUE) portYIELD_FROM_ISR();
+}
+
+// ============================================================================
+// 启动 / 回收
+// ============================================================================
+bool TofSensor::Start(const TofFallParams& params) {
+    if (ready_.load()) return true;
+
+    // ⓪-a 先硬复位传感器（XSHUT 接 G18；悬空时 TOF_XSHUT_GPIO<0 空操作）：
+    //     模块卡死/半初始化时只有断电或拉 XSHUT 能恢复，而 VIN 常电、ESP32 复位不会复位它
+    HardwareReset();
+
+    // ⓪ Settings 里可能是继承自别的固件/手改的坏值 → 再校验一次，非法回落板级默认
+    TofFallParams p = params;
+    const TofParamIssue issue = TofParamsCheck(p);
+    if (issue != TofParamIssue::kOk) {
+        if (p.threshold_mm != kDefaults.threshold_mm || p.confirm_frames != kDefaults.confirm_frames ||
+            p.cooldown_ms != kDefaults.cooldown_ms) {
+            ESP_LOGW(TAG, "保存的 TOF 参数非法（阈值 %d mm / 连续 %d 帧 / 冷却 %d ms：%s），回落板级默认",
+                     p.threshold_mm, p.confirm_frames, p.cooldown_ms, TofParamIssueText(issue));
+        }
+        p = kDefaults;
+    }
+
+    impl_ = std::make_unique<Impl>();
+
+    // ① I2C 总线 + 设备句柄 + 探测 0x29（不在总线上 → ESP_ERR_NOT_FOUND，功能关闭）
+    esp_err_t e = tof_i2c::Open(TOF_I2C_SDA_GPIO, TOF_I2C_SCL_GPIO, TOF_I2C_HZ, TOF_I2C_ADDR, &impl_->i2c);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "I2C 总线/设备 0x%02X 探测失败: %s（SDA=G%d SCL=G%d；TOF 不可用，不影响抽奖/打印）",
+                 TOF_I2C_ADDR, esp_err_to_name(e), static_cast<int>(TOF_I2C_SDA_GPIO),
+                 static_cast<int>(TOF_I2C_SCL_GPIO));
+        impl_.reset();
+        return false;
+    }
+    VL53L0X_DEV dev = &impl_->dev;
+    dev->I2cDevAddr = TOF_I2C_ADDR;
+    dev->i2c = impl_->i2c;   // 平台层只认这个句柄（vl53l0x_i2c_platform.h 把 TwoWire 定义成 i2c_master_dev_t）
+    dev->comms_speed_khz = TOF_I2C_HZ / 1000;
+
+    // ② ST API 初始化链（Adafruit begin() 同序）+ HIGH_SPEED 门限 + 20 ms 预算 + 阈值中断（低有效）
+    uint32_t spad_count = 0;
+    uint8_t is_aperture = 0, vhv = 0, phase = 0;
+    VL53L0X_Error st = VL53L0X_ERROR_NONE;
+    do {
+        if ((st = Step("DataInit", VL53L0X_DataInit(dev))) != VL53L0X_ERROR_NONE) break;
+        if ((st = Step("GetDeviceInfo", VL53L0X_GetDeviceInfo(dev, &impl_->info))) != VL53L0X_ERROR_NONE) break;
+        // ⚠ 型号在 ProductType（0xC0 读出的字节）；ProductId 是 check_part_used 填的字符串 "VL53L0X"，
+        //   取 ProductId[0] 会得到 'V' = 0x56 —— 2026-12-02 真机就踩了这个（误判成模块坏，实际是自己读错字段）。
+        model_id_ = static_cast<uint8_t>(impl_->info.ProductType);
+        rev_major_ = impl_->info.ProductRevisionMajor;
+        rev_minor_ = impl_->info.ProductRevisionMinor;
+        if (model_id_ != TOF_MODEL_ID) {
+            ESP_LOGW(TAG, "型号寄存器 0x%02X ≠ 0x%02X（不是 VL53L0X 或 I2C 线噪声）→ TOF 不可用",
+                     model_id_, TOF_MODEL_ID);
+            st = VL53L0X_ERROR_INVALID_PARAMS;
+            break;
+        }
+        if (rev_major_ != 1 || rev_minor_ != 1) {
+            ESP_LOGW(TAG, "VL53L0X 版本 %d.%d（Adafruit 期望 1.1），继续", rev_major_, rev_minor_);
+        }
+        if ((st = Step("StaticInit", VL53L0X_StaticInit(dev))) != VL53L0X_ERROR_NONE) break;
+        if ((st = Step("PerformRefSpadManagement",
+                       VL53L0X_PerformRefSpadManagement(dev, &spad_count, &is_aperture))) != VL53L0X_ERROR_NONE) {
+            // SPAD 校准失败**不致命**：Adafruit 的 begin() 同样不因此中止；继续用 StaticInit 的默认 SPAD 设置，
+            // 精度略降但能测距（2026-12-02 真机：该模块 SPAD 校准时好时坏，中止会让 TOF 整个不可用）
+            ESP_LOGW(TAG, "SPAD 校准失败（错误码 %d，I2C 失败累计 %u）→ 用默认 SPAD 继续", static_cast<int>(st),
+                     tof_i2c::Errors());
+            st = VL53L0X_ERROR_NONE;
+        }
+        if ((st = Step("PerformRefCalibration", VL53L0X_PerformRefCalibration(dev, &vhv, &phase))) !=
+            VL53L0X_ERROR_NONE) {
+            break;
+        }
+        if ((st = Step("LimitCheck sigma en",
+                       VL53L0X_SetLimitCheckEnable(dev, VL53L0X_CHECKENABLE_SIGMA_FINAL_RANGE, 1))) !=
+            VL53L0X_ERROR_NONE) {
+            break;
+        }
+        if ((st = Step("LimitCheck signal en",
+                       VL53L0X_SetLimitCheckEnable(dev, VL53L0X_CHECKENABLE_SIGNAL_RATE_FINAL_RANGE, 1))) !=
+            VL53L0X_ERROR_NONE) {
+            break;
+        }
+        if ((st = Step("LimitCheck signal val",
+                       VL53L0X_SetLimitCheckValue(dev, VL53L0X_CHECKENABLE_SIGNAL_RATE_FINAL_RANGE,
+                                                  kSignalRateMinFp))) != VL53L0X_ERROR_NONE) {
+            break;
+        }
+        if ((st = Step("LimitCheck sigma val",
+                       VL53L0X_SetLimitCheckValue(dev, VL53L0X_CHECKENABLE_SIGMA_FINAL_RANGE, kSigmaMaxFp))) !=
+            VL53L0X_ERROR_NONE) {
+            break;
+        }
+        if ((st = Step("TimingBudget", VL53L0X_SetMeasurementTimingBudgetMicroSeconds(dev, TOF_TIMING_BUDGET_US))) !=
+            VL53L0X_ERROR_NONE) {
+            break;
+        }
+        if ((st = Step("DeviceMode", VL53L0X_SetDeviceMode(dev, VL53L0X_DEVICEMODE_CONTINUOUS_RANGING))) !=
+            VL53L0X_ERROR_NONE) {
+            break;
+        }
+        // 每帧中断（NEW_MEASURE_READY）：窗口判定（20～50 cm 这类 >255 mm 的窗口）只能放软件里做，
+        // 硬件阈值中断的上限是 255 mm（超了 ST API 会整表覆盖 20 ms 时序预算）
+        if ((st = Step("GpioConfig",
+                       VL53L0X_SetGpioConfig(dev, 0, VL53L0X_DEVICEMODE_CONTINUOUS_RANGING,
+                                             VL53L0X_GPIOFUNCTIONALITY_NEW_MEASURE_READY,
+                                             VL53L0X_INTERRUPTPOLARITY_LOW))) != VL53L0X_ERROR_NONE) {
+            break;
+        }
+    } while (false);
+    if (st != VL53L0X_ERROR_NONE) {
+        ESP_LOGW(TAG, "VL53L0X 初始化失败（I2C 失败累计 %u）→ TOF 不可用，不影响抽奖/打印",
+                 tof_i2c::Errors());
+        // 失败也要把传感器送回干净状态，否则下一次重试会接着失败（真机：连续重试时 SPAD 一直报 -20）
+        VL53L0X_StopMeasurement(dev);   // 内部把模式切回单次测距（standby）
+        tof_i2c::Close(impl_->i2c);
+        impl_.reset();
+        return false;
+    }
+
+    // ③ GPIO 中断脚：输入 + 内部上拉（模块已有 47 kΩ 上拉到 VDD；内部上拉抬高高电平余量），下降沿 = GPIO1 拉低
+    gpio_config_t io = {};
+    io.pin_bit_mask = 1ULL << TOF_INT_GPIO;
+    io.mode = GPIO_MODE_INPUT;
+    io.pull_up_en = GPIO_PULLUP_ENABLE;
+    io.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io.intr_type = GPIO_INTR_NEGEDGE;
+    e = gpio_config(&io);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "INT 脚 GPIO%d 配置失败: %s（TOF 不可用）", static_cast<int>(TOF_INT_GPIO), esp_err_to_name(e));
+        Teardown();
+        return false;
+    }
+    // GPIO ISR 服务全局只能装一次；按钮/红外/W5500 也可能装过 → 容忍 INVALID_STATE
+    e = gpio_install_isr_service(0);
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "GPIO ISR 服务安装失败: %s（TOF 不可用）", esp_err_to_name(e));
+        Teardown();
+        return false;
+    }
+    queue_ = xQueueCreate(kQueueLen, sizeof(Edge));
+    mutex_ = xSemaphoreCreateRecursiveMutex();
+    if (queue_ == nullptr || mutex_ == nullptr) {
+        ESP_LOGW(TAG, "TOF 队列/互斥锁创建失败（内存不足；TOF 不可用）");
+        Teardown();
+        return false;
+    }
+    {
+        Lock();
+        params_ = p;
+        filter_ = TofFallFilter(p);
+        filter_.SetEventCallback([this](const TofFallEvent& ev) { OnFilterEvent(ev); });
+        Unlock();
+    }
+    // 先起任务再挂中断：队列里的事件永远有消费者
+    if (xTaskCreate(&TofSensor::TaskEntry, "tof_fall", kTaskStack, this, kTaskPrio, &task_) != pdPASS) {
+        ESP_LOGW(TAG, "TOF 任务创建失败（内存不足；TOF 不可用）");
+        Teardown();
+        return false;
+    }
+
+    // ④ 启动背靠背连续测距（StartMeasurement 内部按阈值模式检查是否需要整表；两阈值 ≤255 → 不灌表，20 ms 预算保住）
+    if (Step("StartMeasurement", VL53L0X_StartMeasurement(dev)) != VL53L0X_ERROR_NONE) {
+        Teardown();
+        return false;
+    }
+    impl_->measuring = true;
+
+    // ⑤ 基线帧：等第一帧完成读一次。开机时已有物体在区内 → 过滤器记为序号 0（不计数），离开后才计新的一次
+    vTaskDelay(pdMS_TO_TICKS(kBootFrameWaitMs));
+    bool below0 = false;
+    {
+        VL53L0X_RangingMeasurementData_t d{};
+        VL53L0X_Error s2 = VL53L0X_GetRangingMeasurementData(dev, &d);
+        if (s2 == VL53L0X_ERROR_NONE) s2 = VL53L0X_ClearInterruptMask(dev, 0);
+        if (s2 == VL53L0X_ERROR_NONE) {
+            const int mm0 = static_cast<int>(d.RangeMilliMeter);
+            // 与 ReadFrame 同一口径：无目标（0 mm / 超量程）不算"在区内"
+            const bool valid0 = d.RangeStatus == 0 && mm0 >= TOF_RANGE_MIN_VALID_MM && mm0 <= TOF_RANGE_MAX_VALID_MM;
+            below0 = valid0 && mm0 >= p.near_mm && mm0 <= p.threshold_mm;
+            Lock();
+            last_mm_ = d.RangeMilliMeter;
+            last_status_ = d.RangeStatus;
+            last_sig_ = static_cast<float>(d.SignalRateRtnMegaCps) / 65536.0f;
+            last_amb_ = static_cast<float>(d.AmbientRateRtnMegaCps) / 65536.0f;
+            last_spads_ = d.EffectiveSpadRtnCount;
+            Unlock();
+        } else {
+            ESP_LOGW(TAG, "基线帧读取失败（错误码 %d），按畅通起步", static_cast<int>(s2));
+        }
+    }
+    {
+        Lock();
+        filter_.SyncInitial(esp_timer_get_time(), below0);
+        Unlock();
+    }
+
+    // ⑥ 挂中断（基线之后：之前 GPIO1 若已拉低，挂上后会立刻来一个沿，读到的是当前真实帧，无害）
+    e = gpio_isr_handler_add(TOF_INT_GPIO, &TofSensor::Isr, this);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "INT 脚 GPIO%d 中断注册失败: %s（TOF 不可用）", static_cast<int>(TOF_INT_GPIO),
+                 esp_err_to_name(e));
+        Teardown();
+        return false;
+    }
+    handler_added_ = true;
+    xQueueReset(queue_);
+    ready_.store(true);
+    ESP_LOGI(TAG,
+             "TOF 就绪：SDA=G%d SCL=G%d INT=G%d(下降沿)，型号 0x%02X rev %d.%d，SPAD %u%s，预算 %d µs，"
+             "窗口 %d~%d mm，连续 %d 帧，冷却 %d ms，触发=%s；开机基线 %s（%d mm）",
+             static_cast<int>(TOF_I2C_SDA_GPIO), static_cast<int>(TOF_I2C_SCL_GPIO),
+             static_cast<int>(TOF_INT_GPIO), model_id_, rev_major_, rev_minor_, static_cast<unsigned>(spad_count),
+             is_aperture ? "(光圈)" : "", TOF_TIMING_BUDGET_US, p.near_mm, p.threshold_mm, p.confirm_frames, p.cooldown_ms,
+             p.trigger ? "开" : "关", below0 ? "已有物体在区内" : "畅通", last_mm_);
+    if (below0) ESP_LOGW(TAG, "开机时区内已有物体：等它离开，这一次不计（序号 0）");
+    // prime：把基线读之后传感器再次拉低的 INT 清干净（否则 GPIO1 常低、没有下一个下降沿）
+    ReadFrame(esp_timer_get_time());
+    return true;
+}
+
+void TofSensor::HardwareReset() {
+    // 用 volatile 变量避免 "1ULL << -1" 被常量折叠成 -Werror=shift-count-negative（TOF_XSHUT_GPIO 常为 -1）
+    volatile int pin = TOF_XSHUT_GPIO;
+    if (pin < 0) return;
+    gpio_config_t io = {};
+    io.pin_bit_mask = 1ULL << pin;
+    io.mode = GPIO_MODE_OUTPUT;
+    io.pull_up_en = GPIO_PULLUP_DISABLE;
+    io.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&io);
+    gpio_set_level(static_cast<gpio_num_t>(TOF_XSHUT_GPIO), 0);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(static_cast<gpio_num_t>(TOF_XSHUT_GPIO), 1);
+    vTaskDelay(pdMS_TO_TICKS(3));   // 手册 tBOOT ≈ 1.2 ms
+}
+
+void TofSensor::Teardown() {
+    ready_.store(false);
+    if (task_ != nullptr) {
+        vTaskDelete(task_);
+        task_ = nullptr;
+    }
+    if (handler_added_) {
+        gpio_isr_handler_remove(TOF_INT_GPIO);
+        handler_added_ = false;
+    }
+    if (impl_) {
+        if (impl_->measuring) {
+            VL53L0X_StopMeasurement(&impl_->dev);   // 尽力而为：设备即将销毁
+            impl_->measuring = false;
+        }
+        tof_i2c::Close(impl_->i2c);
+        impl_.reset();
+    }
+    if (queue_ != nullptr) {
+        vQueueDelete(queue_);
+        queue_ = nullptr;
+    }
+    if (mutex_ != nullptr) {
+        vSemaphoreDelete(mutex_);
+        mutex_ = nullptr;
+    }
+}
+
+TofSensor::TofSensor() = default;
+
+TofSensor::~TofSensor() { Teardown(); }
+
+// ============================================================================
+// 任务：先清空队列逐个喂帧（铁律 38：到期 tick 只能在队列清空之后），再按过滤器到期时刻等待
+// ============================================================================
+void TofSensor::TaskEntry(void* arg) { static_cast<TofSensor*>(arg)->TaskLoop(); }
+
+void TofSensor::TaskLoop() {
+    Edge e;
+    for (;;) {
+        // 每个沿 = 一帧（阈值模式下传感器每帧最多触发一次；清中断后下一帧才会再触发）
+        while (xQueueReceive(queue_, &e, 0) == pdTRUE) {
+            if (e.kind == 1) {
+                FeedFrame(e.t_us, e.mm, e.valid != 0);
+            } else {
+                ReadFrame(e.t_us);
+            }
+        }
+        // 自愈（2026-12-02 真机踩到）：基线读之后传感器会马上再次拉低 INT，若那一下的沿丢失
+        // （挂 ISR 窗口 / 队列 reset），GPIO1 就常低、再也不来下降沿 → 任务永久阻塞。
+        // 这里兜底：INT 已拉低但 >50 ms 没读到新帧 → 主动读一帧并清中断。
+        if (ready_.load() && !injecting_.load() && gpio_get_level(static_cast<gpio_num_t>(TOF_INT_GPIO)) == 0) {
+            const int64_t now_us = esp_timer_get_time();
+            if (now_us - last_frame_us_.load() > 50 * 1000) {
+                ReadFrame(now_us);
+                continue;
+            }
+        }
+        int64_t deadline = -1;
+        if (Lock()) {
+            deadline = filter_.NextDeadlineUs();
+            Unlock();
+        }
+        const int64_t now = esp_timer_get_time();
+        if (deadline >= 0 && deadline <= now) {
+            Tick();
+            continue;
+        }
+        // ⚠ 等待上限 50 ms：自愈检查在循环顶部，若这里睡到死（portMAX_DELAY）就永远轮不到自愈
+        //   （2026-12-02 真机：INT 卡低 + 无沿 → 任务永久阻塞、流式一行不出）
+        TickType_t ticks = pdMS_TO_TICKS(50);
+        if (deadline >= 0) {
+            const int64_t wait_us = deadline - now;
+            const uint32_t wait_ms = static_cast<uint32_t>((wait_us + 999) / 1000);
+            if (wait_ms < 50) ticks = wait_ms == 0 ? 1 : pdMS_TO_TICKS(wait_ms);
+            if (ticks == 0) ticks = 1;
+        }
+        xQueueReceive(queue_, &e, ticks);   // 结果不重要：回到①处理（超时则由"已到期"分支 tick）
+    }
+}
+
+void TofSensor::ReadFrame(int64_t t_us) {
+    if (!impl_ || !ready_.load()) return;
+    VL53L0X_RangingMeasurementData_t data{};
+    bool ok = false;
+    VL53L0X_Error st = VL53L0X_ERROR_NONE;
+    if (Lock()) {
+        st = VL53L0X_GetRangingMeasurementData(&impl_->dev, &data);
+        if (st == VL53L0X_ERROR_NONE) st = VL53L0X_ClearInterruptMask(&impl_->dev, 0);
+        Unlock();
+    } else {
+        return;
+    }
+    if (st != VL53L0X_ERROR_NONE) {
+        // 读帧/清中断失败：不喂过滤器（无信息），连续 ≥5 次 → 降级（传感器被拔/总线挂死）
+        const uint32_t streak = i2c_fail_streak_.fetch_add(1) + 1;
+        if (streak >= static_cast<uint32_t>(kMaxI2cFailStreak)) {
+            ESP_LOGE(TAG, "读帧/清中断连续失败 %u 次（最后错误码 %d，I2C 失败累计 %u）",
+                     static_cast<unsigned>(streak), static_cast<int>(st), tof_i2c::Errors());
+            Degrade("I2C 连续失败");
+        }
+        return;
+    }
+    i2c_fail_streak_.store(0);
+    ok = true;
+    // 有效帧 = 状态 0 **且**距离落在量程窗口内：无目标时芯片返回 0 mm（状态仍 0）或 8190/8191，
+    // 必须当"畅通"否则 0 mm 会被判成"一直在阈值内" → 假落体（真机 16 s 数出 49 次）
+    const int mm = static_cast<int>(data.RangeMilliMeter);
+    const bool valid = data.RangeStatus == 0 && mm >= TOF_RANGE_MIN_VALID_MM && mm <= TOF_RANGE_MAX_VALID_MM;
+    if (Lock()) {
+        last_mm_ = mm;
+        last_status_ = data.RangeStatus;
+        last_valid_ = valid;
+        last_sig_ = static_cast<float>(data.SignalRateRtnMegaCps) / 65536.0f;
+        last_amb_ = static_cast<float>(data.AmbientRateRtnMegaCps) / 65536.0f;
+        last_spads_ = data.EffectiveSpadRtnCount;
+        Unlock();
+    }
+    if (ok) FeedFrame(t_us, mm, valid);
+}
+
+void TofSensor::FeedFrame(int64_t t_us, int mm, bool valid) {
+    frames_.fetch_add(1, std::memory_order_relaxed);
+    last_frame_us_.store(esp_timer_get_time());
+    if (!Lock()) return;
+    filter_.OnFrame(t_us, mm, valid);   // 事件回调 OnFilterEvent 在此处被调（持锁）
+    const bool stream = stream_.load();
+    const int near = params_.near_mm;
+    const int thr = params_.threshold_mm;
+    const int st = valid ? 0 : -1;   // 无效帧（无目标/超量程）统一显示 -1
+    const float sig = last_sig_, amb = last_amb_;
+    const int spads = last_spads_;
+    Unlock();
+    if (stream) {
+        ESP_LOGI(TAG, "TOF t=%lld mm=%d st=%d(%s) sig=%.2f amb=%.2f spad=%d below=%d", (long long)t_us, mm, st,
+                 RangeStatusName(st), (double)sig, (double)amb, spads,
+                 (valid && mm >= near && mm <= thr) ? 1 : 0);
+    }
+}
+
+void TofSensor::Tick() {
+    if (!Lock()) return;
+    filter_.OnTick(esp_timer_get_time());
+    Unlock();
+}
+
+// ============================================================================
+// 事件：中文日志 + 转发（过滤器回调；持锁、任务上下文）
+// ============================================================================
+void TofSensor::OnFilterEvent(const TofFallEvent& ev) {
+    switch (ev.kind) {
+        case TofFallEvent::Kind::kFallStart:
+            ESP_LOGI(TAG, "落体 #%" PRId64 " 确认：%d 帧，首帧 %d mm 最近 %d mm，历时 %" PRId64 " ms%s", ev.pass_index,
+                     ev.frames, ev.first_mm, ev.min_mm, ev.duration_us / 1000, ev.want_trigger ? "，→ 触发抽奖" : "");
+            break;
+        case TofFallEvent::Kind::kFallEnd:
+            ESP_LOGI(TAG, "落体 #%" PRId64 " 结束：%d 帧，最近 %d mm，历时 %" PRId64 " ms", ev.pass_index, ev.frames,
+                     ev.min_mm, ev.duration_us / 1000);
+            break;
+        case TofFallEvent::Kind::kSuppressedCooldown:
+            ESP_LOGI(TAG, "冷却期内（< %d ms）：本次只计数不触发", params_.cooldown_ms);
+            break;
+        case TofFallEvent::Kind::kGlitch:
+            ESP_LOGD(TAG, "毛刺：%d 帧（首帧 %d mm）", ev.frames, ev.first_mm);   // D 级：环境噪声下可能较多
+            break;
+        default:
+            break;
+    }
+    if (fall_cb_) {
+        TofFallEvent fwd = ev;
+        if (stream_.load() || injecting_.load()) fwd.want_trigger = false;   // 流式/自检：绝不触发
+        fall_cb_(fwd);
+    }
+}
+
+// ============================================================================
+// 降级（规则 7：只关自己，不碰别人）
+// ============================================================================
+void TofSensor::Degrade(const char* why) {
+    if (degraded_.exchange(true)) return;
+    ready_.store(false);
+    ESP_LOGE(TAG, "TOF 降级：%s（I2C 失败累计 %u，中断 %u 次，帧 %u）→ 关中断、停止测距；抽奖/打印/网络不受影响",
+             why, tof_i2c::Errors(), static_cast<unsigned>(interrupts_.load()), static_cast<unsigned>(frames_.load()));
+    if (handler_added_) {
+        gpio_isr_handler_remove(TOF_INT_GPIO);
+        handler_added_ = false;
+    }
+    if (Lock()) {
+        if (impl_ && impl_->measuring) {
+            VL53L0X_StopMeasurement(&impl_->dev);
+            impl_->measuring = false;
+        }
+        Unlock();
+    }
+    // 不关总线、不删任务：Status 仍能报降级原因；任务阻塞在空队列上，零 CPU
+    // 自愈（2026-12-02 真机：模块 I2C 偶发超时 → 降级后不恢复就只能人工拔电）：
+    // 3 s 后整机重建（Teardown + Start），Start 会先拉 XSHUT 硬复位传感器
+    if (TOF_XSHUT_GPIO >= 0 && !recover_requested_.exchange(true)) {
+        if (xTaskCreate(&TofSensor::RecoverEntry, "tof_recover", 4608, this, kTaskPrio, nullptr) != pdPASS) {
+            recover_requested_.store(false);
+            ESP_LOGW(TAG, "TOF 自愈任务创建失败（保持降级）");
+        } else {
+            ESP_LOGW(TAG, "TOF 3 s 后自动硬复位重试（XSHUT=G%d）", static_cast<int>(TOF_XSHUT_GPIO));
+        }
+    }
+}
+
+void TofSensor::RecoverEntry(void* arg) {
+    auto* self = static_cast<TofSensor*>(arg);
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    ESP_LOGW(TAG, "TOF 自愈：拉 XSHUT 硬复位 + 重新初始化…");
+    self->Teardown();          // 删旧任务/队列/锁、关总线（此时旧任务已阻塞在空队列上）
+    self->degraded_.store(false);
+    self->recover_requested_.store(false);
+    if (self->Start(self->params_)) {
+        ESP_LOGI(TAG, "TOF 自愈成功：已恢复测距（计数保留）");
+    } else {
+        ESP_LOGW(TAG, "TOF 自愈失败（保持降级；可重启或检查接线/供电）");
+    }
+    vTaskDelete(nullptr);
+}
+
+// ============================================================================
+// 参数 / 状态 / 流式 / 注入
+// ============================================================================
+bool TofSensor::ApplyParams(const TofFallParams& p) {
+    if (TofParamsCheck(p) != TofParamIssue::kOk) return false;
+    if (mutex_ == nullptr) {   // 未启动：无任务并发，只存参数（供状态展示）
+        params_ = p;
+        return true;
+    }
+    if (!Lock()) return false;
+    bool ok = true;
+    // 窗口参数只在软件过滤器里生效（硬件每帧中断，不涉及阈值寄存器）→ 直接更新
+    if (ok) {
+        filter_.SetParams(p);
+        params_ = p;
+    }
+    Unlock();
+    if (ok) {
+        ESP_LOGI(TAG, "TOF 参数：窗口 %d~%d mm，连续 %d 帧，冷却 %d ms，触发=%s", p.near_mm, p.threshold_mm,
+                 p.confirm_frames,
+                 p.cooldown_ms, p.trigger ? "开" : "关");
+    } else {
+        ESP_LOGW(TAG, "TOF 阈值写入失败（I2C 失败累计 %u），参数未改", tof_i2c::Errors());
+    }
+    return ok;
+}
+
+TofFallParams TofSensor::Params() const {
+    if (mutex_ == nullptr) return params_;   // 未启动：无任务并发，直接读
+    if (!Lock()) return kDefaults;
+    TofFallParams p = params_;
+    Unlock();
+    return p;
+}
+
+TofSensor::TofStatus TofSensor::Status() const {
+    TofStatus s;
+    s.ready = ready_.load();
+    s.degraded = degraded_.load();
+    s.sda = TOF_I2C_SDA_GPIO;
+    s.scl = TOF_I2C_SCL_GPIO;
+    s.pin_int = TOF_INT_GPIO;
+    s.interrupts = interrupts_.load();
+    s.frames = frames_.load();
+    s.i2c_errors = tof_i2c::Errors();
+    s.queue_overflow = overflow_.load();
+    s.stream = stream_.load();
+    s.injecting = injecting_.load();
+    s.int_level = int_level_.load();
+    if (task_ != nullptr) {
+        s.stack_high_water = static_cast<unsigned>(uxTaskGetStackHighWaterMark(task_)) * sizeof(StackType_t);
+        s.task_state = static_cast<int>(eTaskGetState(task_));
+    }
+    if (queue_ != nullptr) s.queue_waiting = static_cast<int>(uxQueueMessagesWaiting(queue_));
+    if (mutex_ != nullptr && Lock()) {
+        s.params = params_;
+        s.pass = filter_.Snapshot();
+        s.model_id = model_id_;
+        s.rev_major = rev_major_;
+        s.rev_minor = rev_minor_;
+        s.last_mm = last_mm_;
+        s.last_status = last_status_;
+        s.last_sig_mcps = last_sig_;
+        s.last_amb_mcps = last_amb_;
+        s.last_spads = last_spads_;
+        s.last_valid = last_valid_;
+        Unlock();
+    } else {
+        // 未启动/启动失败：无任务并发，直接读内存参数；过滤器从默认值起步
+        s.params = params_;
+        s.pass = TofFallSnapshot{};
+    }
+    return s;
+}
+
+void TofSensor::ResetCounter() {
+    if (mutex_ == nullptr) return;   // 未启动：没有可清的实时状态
+    if (!Lock()) return;
+    filter_.Reset();
+    Unlock();
+}
+
+bool TofSensor::SetStream(bool on) {
+    if (!ready_.load() || !impl_) return false;
+    if (!Lock()) return false;
+    // 中断恒为"每帧"（NEW_MEASURE_READY）：窗口判定在软件里（支持 >255 mm 的窗口）。
+    // 流式开关只控制"每帧打日志"与"禁止触发"，不改变中断模式。
+    bool ok = false;
+    if (Step("SetGpioConfig(stream)",
+             VL53L0X_SetGpioConfig(&impl_->dev, 0, VL53L0X_DEVICEMODE_CONTINUOUS_RANGING,
+                                   VL53L0X_GPIOFUNCTIONALITY_NEW_MEASURE_READY,
+                                   VL53L0X_INTERRUPTPOLARITY_LOW)) == VL53L0X_ERROR_NONE) {
+        stream_.store(on);   // SetGpioConfig 内部已 ClearInterruptMask
+        ok = true;
+    }
+    Unlock();
+    ESP_LOGI(TAG, "TOF 流式模式%s（%s）", on ? "开：每帧打一行，触发强制关闭" : "关：回到阈值中断", ok ? "ok" : "失败");
+    return ok;
+}
+
+bool TofSensor::InjectFrame(int mm, bool valid) {
+    if (queue_ == nullptr || !ready_.load()) return false;
+    Edge e{};
+    e.t_us = esp_timer_get_time();
+    e.kind = 1;
+    e.mm = mm;
+    e.valid = valid ? 1 : 0;
+    if (xQueueSend(queue_, &e, 0) != pdTRUE) {
+        overflow_.fetch_add(1);
+        return false;
+    }
+    return true;
+}
+
+bool TofSensor::BeginInjection() {
+    if (!ready_.load() || injecting_.exchange(true)) return false;
+    if (handler_added_) {
+        gpio_isr_handler_remove(TOF_INT_GPIO);   // 暂停真实中断（评审 46/39：自检与真实沿隔离）
+        handler_added_ = false;
+    }
+    if (Lock()) {
+        filter_.SyncInitial(esp_timer_get_time(), false);   // 从畅通重新起步（计数保留）
+        xQueueReset(queue_);
+        Unlock();
+    }
+    ESP_LOGI(TAG, "tofsim 开始：真实中断已暂停，过滤器从畅通重新起步（计数保留）");
+    return true;
+}
+
+void TofSensor::EndInjection() {
+    if (!injecting_.exchange(false)) return;
+    if (!handler_added_ && ready_.load()) {
+        esp_err_t e = gpio_isr_handler_add(TOF_INT_GPIO, &TofSensor::Isr, this);
+        if (e == ESP_OK) {
+            handler_added_ = true;
+        } else {
+            ESP_LOGW(TAG, "tofsim 结束后恢复中断失败: %s（串口 tof 可查；重启可恢复）", esp_err_to_name(e));
+        }
+    }
+    ESP_LOGI(TAG, "tofsim 结束：真实中断已恢复");
+}
