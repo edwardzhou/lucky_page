@@ -43,6 +43,45 @@ h1{font-size:20px;font-weight:700}
 .ap-act input{flex:1 1 auto;min-width:0}
 .ap-act button{flex:0 0 auto}
 .pw{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+/* 扫描动态提示（R1） */
+.spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.45);border-top-color:#fff;border-radius:50%;vertical-align:-2px;margin-right:6px;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.scan-anim{display:flex;align-items:center;gap:18px;padding:14px 0;color:var(--tx-dim);font-size:13px}
+.scan-anim[hidden]{display:none}
+.spin[hidden]{display:none}
+.radar{position:relative;width:46px;height:46px;flex:0 0 auto}
+.radar i{position:absolute;inset:0;border-radius:50%;border:2px solid var(--brand);opacity:0;animation:radar 1.6s ease-out infinite}
+.radar i:nth-child(2){animation-delay:.5s}.radar i:nth-child(3){animation-delay:1s}
+.radar::after{content:'';position:absolute;left:50%;top:50%;width:8px;height:8px;margin:-4px;border-radius:50%;background:var(--brand)}
+@keyframes radar{0%{transform:scale(.2);opacity:.9}100%{transform:scale(1);opacity:0}}
+.ap.skel{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:14px 0;border-bottom:1px solid var(--border)}
+.ap.skel span{display:block;height:12px;border-radius:6px;background:linear-gradient(90deg,var(--inset) 25%,#fff 50%,var(--inset) 75%);background-size:200% 100%;animation:shimmer 1.2s linear infinite}
+.ap.skel .k1{width:42%}.ap.skel .k2{width:22%}
+@keyframes shimmer{to{background-position:-200% 0}}
+#aplist.fadein .ap{animation:apin .25s ease-out both}
+#aplist.fadein .ap:nth-child(2){animation-delay:40ms}#aplist.fadein .ap:nth-child(3){animation-delay:80ms}#aplist.fadein .ap:nth-child(4){animation-delay:120ms}#aplist.fadein .ap:nth-child(5){animation-delay:160ms}#aplist.fadein .ap:nth-child(6){animation-delay:200ms}#aplist.fadein .ap:nth-child(n+7){animation-delay:240ms}
+@keyframes apin{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+/* 密码弹窗 + 显示明文开关（R3/R4） */
+.pw-meta{font-size:12px;color:var(--tx-dim);margin:-4px 0 12px}
+.pw-row{display:grid;grid-template-columns:1fr auto;gap:8px 12px;align-items:center}
+.pw-row label[for=pwInput]{grid-column:1/-1;font-size:12px;color:var(--tx-dim)}
+.pw-row input#pwInput{grid-column:1;min-width:0}
+.pw-toggle{grid-column:2;display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--tx);cursor:pointer;min-height:44px;-webkit-user-select:none;user-select:none}
+.pw-toggle input{position:absolute;opacity:0;width:1px;height:1px}
+.pw-toggle-box{position:relative;width:38px;height:22px;border-radius:11px;background:var(--inset);border:1px solid var(--border);transition:background .15s}
+.pw-toggle-box::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2);transition:left .15s}
+.pw-toggle input:checked + .pw-toggle-box{background:var(--brand)}
+.pw-toggle input:checked + .pw-toggle-box::after{left:18px}
+.pw-toggle input:focus-visible + .pw-toggle-box{outline:2px solid var(--brand);outline-offset:2px}
+.pw-row input#pwInput.reveal{font-family:var(--mono);letter-spacing:.5px}
+/* 断链横幅（R5） */
+/* 断链横幅：固定吸顶（真机：放在 #msg 前时 top=1320px，在视口外，用户看不见）*/
+.netlost{position:fixed;z-index:60;left:50%;top:14px;transform:translateX(-50%);width:min(720px,calc(100vw - 28px));background:#fff4f2;border:1px solid #e8a097;border-left:5px solid #c0392b;border-radius:11px;padding:14px 18px;box-shadow:0 8px 28px rgba(0,0,0,.14);color:#8a2a20;animation:apin .25s ease-out}
+.netlost b{font-size:14px}.netlost p{margin:8px 0 0;font-size:13px;line-height:1.7}
+.netlost .lp-dialog-actions{margin-top:10px;display:flex;gap:10px;flex-wrap:wrap}
+.netlost .lp-dialog-actions button{min-height:44px;min-width:96px}
+.netlost a.pri{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:8px;background:var(--brand);color:#fff;text-decoration:none;font-weight:600}
+@media(max-width:640px){.pw-row{grid-template-columns:1fr}.pw-row input#pwInput{grid-column:1/-1}.pw-toggle{grid-column:1/-1;justify-content:flex-end;padding:6px 0}}
 /* 连接对话框特有部分（外框/按钮走 app.css 的 .lp-dialog） */
 .conn-progress{height:4px;background:var(--inset);border-radius:2px;overflow:hidden;margin:0 0 10px}
 .conn-progress i{display:block;height:100%;width:0;background:var(--brand);transition:width .25s linear}
@@ -68,7 +107,7 @@ h1{font-size:20px;font-weight:700}
   #connDlg{width:92vw;padding:20px}
 }
 </style>
-<link rel="stylesheet" href="./app.css"><title>网络连接 · Lucky Studio</title><meta name="theme-color" content="#194638"><link rel="icon" href="data:,"><script src="./demo.js"></script><script src="./wifi-connect.js"></script></head><body class="lp-app lp-page-wifi" data-page="wifi"><a class="lp-skip" href="#main">跳转到主要内容</a><aside class="lp-sidebar" id="lpSidebar" aria-label="主导航"><a class="lp-brand" href="./index.html"><span class="lp-brand-symbol"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5ZM20 2v4M18 4h4"/></svg></span><span class="lp-brand-name">Lucky Studio<small>幸运翻页机 · 设备控制台</small></span></a><div class="lp-machine"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg><div><strong>Lucky Page Controller</strong><small>LOCAL DEVICE WORKSPACE</small></div></div><div class="lp-group-label">运营工作空间</div><nav class="lp-nav"><a href="./index.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>抽奖工作台</span></a><a href="./prizes.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M5 12v9h14v-9M12 8v13M12 8C5 8 4 2 8 3c3 0 4 5 4 5Zm0 0c7 0 8-6 4-5-3 0-4 5-4 5Z"/></svg><span>奖池管理</span></a><a href="./receipt.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18l-3-2-4 2-4-2-3 2ZM8 8h8M8 12h8M8 16h4"/></svg><span>小票设计</span></a><a href="./pages.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v13H6zM14 3v4h4M9 12h6M9 16h5"/></svg><span>页面内容</span></a><a href="./sound.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4Z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg><span>音效</span></a><a href="./sdcard.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M8 13h8M8 16h5"/></svg><span>SD 卡</span></a></nav><div class="lp-nav-separator"></div><div class="lp-group-label">设备与品牌</div><nav class="lp-nav"><a href="./logo.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 5-5 5 5 4-4 4 4"/></svg><span>品牌素材</span></a><a href="./calibrate.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3v5M5 14v7M12 3v10M12 19v2M19 3v2M19 11v10M2 8h6M9 19h6M16 5h6"/></svg><span>设备标定</span></a><a href="./wifi.html" class="on" aria-current="page"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8 16a6 6 0 0 1 8 0"/><circle cx="12" cy="20" r=".8"/></svg><span>网络连接</span></a><a href="./ir.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>红外计数</span></a></nav><div class="lp-sidebar-bottom"><div class="lp-demo-note" id="demoNotice" hidden><span>演示环境 · 模拟设备数据</span>本次操作不会驱动设备或打印。<br><button id="resetDemo">重置演示数据</button></div><div class="lp-side-foot"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 4v6c0 5-9 10-9 10S3 17 3 12V6ZM8 12l3 3 5-6"/></svg><div><strong>设备本地工作空间</strong><small>Designed for every lucky moment.</small></div></div></div></aside><div class="lp-workspace"><header class="lp-topbar"><div class="lp-breadcrumb"><button class="lp-menu-button" aria-label="打开导航" aria-controls="lpSidebar" aria-expanded="false"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><span class="lp-breadcrumb-parent">设备工作空间</span><span class="lp-breadcrumb-slash">/</span><span>网络连接</span></div><div class="lp-topright"><span class="lp-connection" id="connection"><i></i><span>连接设备中</span></span><span class="lp-topline"></span><time id="clock"></time><span class="lp-topinfo" title="设备本地控制台"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v.1"/></svg></span></div></header><main class="lp-page" id="main"><header class="lp-page-head"><div><div class="lp-eyebrow">NETWORK CONNECTION</div><h1>网络连接</h1><p class="lp-subtitle">管理设备热点、WiFi 连接与自动校时。</p></div><div class="lp-page-actions"><div class="lp-status-slot"><span class="chip" id="headChip"><span class="dot"></span><span id="headChipText">读取中</span></span></div></div></header><div class="lp-content">
+<link rel="stylesheet" href="./app.css"><title>网络连接 · Lucky Studio</title><meta name="theme-color" content="#194638"><link rel="icon" href="data:,"><script src="./demo.js"></script><script src="./wifi-connect.js"></script></head><body class="lp-app lp-page-wifi" data-page="wifi"><a class="lp-skip" href="#main">跳转到主要内容</a><aside class="lp-sidebar" id="lpSidebar" aria-label="主导航"><a class="lp-brand" href="./index.html"><span class="lp-brand-symbol"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5ZM20 2v4M18 4h4"/></svg></span><span class="lp-brand-name">Lucky Studio<small>幸运翻页机 · 设备控制台</small></span></a><div class="lp-machine"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg><div><strong>Lucky Page Controller</strong><small>LOCAL DEVICE WORKSPACE</small></div></div><div class="lp-group-label">运营工作空间</div><nav class="lp-nav"><a href="./index.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>抽奖工作台</span></a><a href="./prizes.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M5 12v9h14v-9M12 8v13M12 8C5 8 4 2 8 3c3 0 4 5 4 5Zm0 0c7 0 8-6 4-5-3 0-4 5-4 5Z"/></svg><span>奖池管理</span></a><a href="./receipt.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18l-3-2-4 2-4-2-3 2ZM8 8h8M8 12h8M8 16h4"/></svg><span>小票设计</span></a><a href="./pages.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v13H6zM14 3v4h4M9 12h6M9 16h5"/></svg><span>页面内容</span></a><a href="./sound.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4Z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg><span>音效</span></a><a href="./sdcard.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M8 13h8M8 16h5"/></svg><span>SD 卡</span></a></nav><div class="lp-nav-separator"></div><div class="lp-group-label">设备与品牌</div><nav class="lp-nav"><a href="./logo.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 5-5 5 5 4-4 4 4"/></svg><span>品牌素材</span></a><a href="./calibrate.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3v5M5 14v7M12 3v10M12 19v2M19 3v2M19 11v10M2 8h6M9 19h6M16 5h6"/></svg><span>设备标定</span></a><a href="./wifi.html" class="on" aria-current="page"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8 16a6 6 0 0 1 8 0"/><circle cx="12" cy="20" r=".8"/></svg><span>网络连接</span></a><a href="./ir.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>红外计数</span></a><a href="./tof.html"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="3.5"/><path d="M5.6 5.6 7.8 7.8M16.2 16.2l2.2 2.2M18.4 5.6l-2.2 2.2M7.8 16.2l-2.2 2.2"/></svg><span>红外测距</span></a></nav><div class="lp-sidebar-bottom"><div class="lp-demo-note" id="demoNotice" hidden><span>演示环境 · 模拟设备数据</span>本次操作不会驱动设备或打印。<br><button id="resetDemo">重置演示数据</button></div><div class="lp-side-foot"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 4v6c0 5-9 10-9 10S3 17 3 12V6ZM8 12l3 3 5-6"/></svg><div><strong>设备本地工作空间</strong><small>Designed for every lucky moment.</small></div></div></div></aside><div class="lp-workspace"><header class="lp-topbar"><div class="lp-breadcrumb"><button class="lp-menu-button" aria-label="打开导航" aria-controls="lpSidebar" aria-expanded="false"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><span class="lp-breadcrumb-parent">设备工作空间</span><span class="lp-breadcrumb-slash">/</span><span>网络连接</span></div><div class="lp-topright"><span class="lp-connection" id="connection"><i></i><span>连接设备中</span></span><span class="lp-topline"></span><time id="clock"></time><span class="lp-topinfo" title="设备本地控制台"><svg class="lp-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v.1"/></svg></span></div></header><main class="lp-page" id="main"><header class="lp-page-head"><div><div class="lp-eyebrow">NETWORK CONNECTION</div><h1>网络连接</h1><p class="lp-subtitle">管理设备热点、WiFi 连接与自动校时。</p></div><div class="lp-page-actions"><div class="lp-status-slot"><span class="chip" id="headChip"><span class="dot"></span><span id="headChipText">读取中</span></span></div></div></header><div class="lp-content">
 
 
 
@@ -163,7 +202,7 @@ h1{font-size:20px;font-weight:700}
 
 <div class="card">
   <div class="card-title">连接操作</div>
-  <button class="action-btn primary" id="scanBtn" onclick="scan()">扫描 WiFi</button>
+  <button class="action-btn primary" id="scanBtn" onclick="scan()"><span class="spin" id="scanSpin" hidden></span><span id="scanBtnText">扫描 WiFi</span></button>
   <button class="action-btn danger" id="discBtn" onclick="disconnectWifi()" style="display:none">断开 WiFi 连接</button>
   <button class="action-btn danger" id="reconBtn" onclick="reconnectWifi()" style="display:none">重新连接</button>
   <div class="hint">已连接时扫描会打断 STA，设备会拒绝；更换网络请先「断开 WiFi 连接」（凭据保留，新网络连不上会自动连回）。结果在下方「附近 WiFi」。</div>
@@ -214,6 +253,7 @@ h1{font-size:20px;font-weight:700}
 
 <div class="card">
   <div class="card-title">附近 WiFi</div>
+  <div id="scanAnim" class="scan-anim" hidden><div class="radar"><i></i><i></i><i></i></div><div class="scan-text">正在扫描附近网络… <span id="scanSecs">0</span> 秒</div></div>
   <div id="aplist" class="empty-hint">点击上方按钮扫描附近 WiFi</div>
   <div id="scmsg" class="note"></div>
 </div>
@@ -230,7 +270,8 @@ h1{font-size:20px;font-weight:700}
   </div>
   <button class="pri block" id="connManual" onclick="connect()">连接</button>
   <div class="hint">连上（拿到 IP）后才会保存；密码错的凭据不会被保存，也不会在重启后反复尝试。</div>
-  <div class="msg" id="msg"></div>
+  <div class="netlost" id="netlost" hidden><b>⚠ 与设备的连接已断开</b><p id="netlostText"></p><p id="netlostCount"></p><div class="lp-dialog-actions"><button type="button" id="netlostStay">留在此页</button><a id="netlostGo" class="pri" href="http://192.168.4.1/wifi.html">打开 192.168.4.1 继续</a></div></div>
+<div class="msg" id="msg"></div>
 </div>
 
 <div class="zone-danger">
@@ -255,6 +296,20 @@ h1{font-size:20px;font-weight:700}
 
 </div><footer class="lp-footer"><span><i class="lp-dot"></i>Lucky Studio <span style="color:#bdc8b9">/</span> 幸运翻页机控制台</span><span id="footerMode">本地连接 · 无需外部资源</span></footer></main></div>
 <!-- 连接过程对话框：进行中显示进度；失败就地改密码重试（文案由 wifi-connect.js 生成） -->
+<dialog class="lp-dialog pw-dlg" id="pwDlg" aria-labelledby="pwTitle">
+  <h3 id="pwTitle">连接到 WiFi</h3>
+  <div class="pw-meta" id="pwMeta"></div>
+  <div class="field pw-row">
+    <label for="pwInput">密码</label>
+    <input id="pwInput" type="password" maxlength="63" placeholder="输入 WiFi 密码" autocomplete="new-password" inputmode="text">
+    <label class="pw-toggle"><input type="checkbox" id="pwShow"><span class="pw-toggle-box"></span>显示密码</label>
+  </div>
+  <div class="hint">连上才保存；密码错误不会落盘。显示开关只影响本页面显示。</div>
+  <div class="lp-dialog-actions">
+    <button type="button" id="pwCancel">取消</button>
+    <button type="button" id="pwOk" class="pri">连接</button>
+  </div>
+</dialog>
 <dialog class="lp-dialog" id="connDlg" aria-labelledby="connTitle">
   <h3 id="connTitle">正在连接…</h3>
   <div class="conn-progress" id="connProgress"><i id="connBar"></i></div>
@@ -264,6 +319,7 @@ h1{font-size:20px;font-weight:700}
   <div class="field" id="connPwField" hidden>
     <label for="connPw">重新输入密码</label>
     <input id="connPw" type="password" maxlength="63" placeholder="WiFi 密码" autocomplete="new-password">
+    <label class="pw-toggle"><input type="checkbox" id="connPwShow"><span class="pw-toggle-box"></span>显示密码</label>
   </div>
   <div class="lp-dialog-actions">
     <button type="button" id="connCancel">取消</button>
@@ -278,6 +334,27 @@ let polling=null, savedCount=0, scanTimer=null, aps=[], apCustom=false, apName='
 let configuredSsid='';                                              // 后台正在连的已保存网络（「重新输入密码」用）
 let bgFailSsid='';                                                  // 后台失败面板上显示的网络（预填用，面板自己维护）
 let connSeq=0, connTimer=null, connTick=null, connSsid='', connPass='', connSecure=false;   // 连接对话框状态
+// 访问路径（R5）：经路由器（STA 地址）访问时，断开 WiFi 会切断本页链路 → 引导改用热点 192.168.4.1
+const accessVia = (location.hostname==='192.168.4.1') ? 'ap' : 'sta';
+let netlostTimer=null, netlostTick=null;
+function onNetError(e, pending){
+  if(!(e instanceof TypeError)) return;           // 只处理网络层失败（HTTP 4xx/5xx 不是断链）
+  if(!$('#netlost').hidden) return;
+  const nl=$('#netlost'); nl.hidden=false;
+  const apName=($('#apHintSsid').textContent||'lucky-page-XXXX');
+  if(accessVia==='sta'){
+    $('#netlostText').textContent=(pending?'正在断开 WiFi，本页面与设备的连接即将中断。':'设备刚刚断开了 WiFi（或切换了网络），本页面与设备的链路已断开。')+'请把手机/电脑连到设备热点 '+apName+'（密码见设备屏幕/串口，默认 12345678），再用 192.168.4.1 打开本页继续。';
+    $('#netlostGo').hidden=false; $('#netlostStay').hidden=false;
+    let n=10; const c=$('#netlostCount'); c.textContent=n+' 秒后自动尝试跳转到 192.168.4.1…';
+    clearInterval(netlostTick); netlostTick=setInterval(()=>{ n--; if(n<=0){ clearInterval(netlostTick); location.href='http://192.168.4.1/wifi.html'; return; } c.textContent=n+' 秒后自动尝试跳转到 192.168.4.1…'; },1000);
+  }else{
+    $('#netlostText').textContent='设备不可达。请检查设备是否上电、手机/电脑是否仍连着热点 '+apName+'。本页会每 3 秒自动重试。';
+    $('#netlostGo').hidden=true; $('#netlostStay').hidden=true;
+    clearInterval(netlostTick); netlostTick=setInterval(async()=>{ try{ const r=await fetch('/api/wifi',{cache:'no-store'}); if(r.ok){ clearInterval(netlostTick); nl.hidden=true; refresh(); } }catch(_){} },3000);
+  }
+  stopConnTimers(); const cd=$('#connDlg'); if(cd&&cd.open) cd.close(); stopScan('');
+}
+function askConfirm(title,message,action){ if(window.Lucky&&Lucky.confirm) return Lucky.confirm(title,message,action); return Promise.resolve(confirm(title+'\n'+message)); }
 
 function setMsg(kind,text){ if(window.showMsg) showMsg('#msg',kind,text); else { const m=$('#msg'); m.className='msg show '+(kind==='ok'?'ok':'err'); m.textContent=text; } }
 
@@ -350,7 +427,7 @@ async function refresh(){
     renderBgFail(d, connected);
     if(configured && !connected && !d.user_disconnected && !polling){ polling=setInterval(refresh, 3000); }
     if((connected || d.user_disconnected) && polling){ clearInterval(polling); polling=null; }
-  }catch(e){ $('#staStatus').textContent='读取失败'; }
+  }catch(e){ $('#staStatus').textContent='读取失败'; onNetError(e); }
 }
 
 // ---- 热点名可改（学习 artnet）----
@@ -481,12 +558,23 @@ async function useEthDhcp(){
 
 // ---- 断开 / 重连（保留凭据；学习 artnet）----
 async function disconnectWifi(){
-  if(!confirm('断开与路由器的连接？\n已保存的凭据会保留，随时可再连接（热点不受影响，抽奖照常）。')) return;
-  const r=await fetch('/api/wifi/disconnect',{method:'POST'});
-  const d=await r.json().catch(()=>({}));
-  if(!r.ok){ setMsg('warn','❌ '+(d.error||'断开失败')); return; }
-  setMsg('ok','已断开（凭据保留）；点「重新连接」即可恢复');
-  refresh();
+  const viaSta=accessVia==='sta';
+  const ok=await askConfirm('断开与路由器的连接？','已保存的凭据会保留，随时可再连接（热点不受影响，抽奖照常）。'+(viaSta?'\n\n⚠ 你现在是通过路由器访问设备：断开后本页面会失去连接，请连设备热点后打开 192.168.4.1 继续。':''),'断开');
+  if(!ok) return;
+  if(viaSta){
+    // ⚠ 经 STA 访问时，disconnect 的响应包会随链路一起消失（真机：fetch 挂到 TCP 超时 >20 s，页面像卡死）。
+    //   所以不等响应：先显示断链引导（倒计时跳热点），请求在后台发出即可。
+    onNetError(new TypeError('sta disconnect'), true);
+    try{ fetch('/api/wifi/disconnect',{method:'POST'}).catch(()=>{}); }catch(e){}
+    return;
+  }
+  try{
+    const r=await fetch('/api/wifi/disconnect',{method:'POST'});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){ setMsg('warn','❌ '+(d.error||'断开失败')); return; }
+    setMsg('ok','已断开（凭据保留）；点「重新连接」即可恢复');
+    refresh();
+  }catch(e){ onNetError(e); }
 }
 async function reconnectWifi(){
   const r=await fetch('/api/wifi/reconnect',{method:'POST'});
@@ -497,58 +585,92 @@ async function reconnectWifi(){
 }
 
 // ---- 异步扫描 + 轮询（学习 artnet：不再阻塞卡 3 秒）----
+let scanStarted=0, scanSecTimer=null, scanDeadlineTimer=null;
+function scanAnim(on){
+  const a=$('#scanAnim'), btn=$('#scanBtn'), sp=$('#scanSpin'), tx=$('#scanBtnText');
+  a.hidden=!on; btn.disabled=on; sp.hidden=!on; tx.textContent=on?'扫描中…':'扫描 WiFi';
+  clearInterval(scanSecTimer); clearTimeout(scanDeadlineTimer);
+  if(on){
+    scanStarted=Date.now(); $('#scanSecs').textContent='0';
+    $('#aplist').className=''; $('#aplist').innerHTML='<div class="ap skel"><span class="k1"></span><span class="k2"></span></div>'.repeat(3);
+    $('#scmsg').textContent='';
+    scanSecTimer=setInterval(()=>{$('#scanSecs').textContent=String(Math.floor((Date.now()-scanStarted)/1000))},500);
+    scanDeadlineTimer=setTimeout(()=>{ stopScan('⚠ 扫描超时（15 秒无结果），请重试'); },15000);
+  }
+}
+function stopScan(msg){
+  scanAnim(false); clearTimeout(scanTimer);
+  if(msg){ $('#aplist').className='empty-hint'; $('#aplist').textContent=''; $('#scmsg').textContent=msg; }
+}
 async function scan(){
-  const btn=$('#scanBtn'); btn.disabled=true;
-  $('#scmsg').textContent='扫描中…'; $('#aplist').innerHTML='';
-  $('#aplist').className='';
+  if($('#scanBtn').disabled) return;
+  clearTimeout(scanTimer); scanAnim(true);
   try{
-    const r=await fetch('/api/wifi/scan',{method:'POST'});
-    const d=await r.json().catch(()=>({}));
-    if(!r.ok){ $('#scmsg').textContent='⚠ '+(d.error||'扫描失败'); btn.disabled=false; return; }
+    let r=await fetch('/api/wifi/scan',{method:'POST'});
+    let d=await r.json().catch(()=>({}));
+    if(r.status===409){
+      // 已连接：扫描会打断 STA。用户确认后先断开（凭据保留）再扫；若本页是经 STA 访问，断开后本页将失去链路 → 由 onNetError 引导
+      scanAnim(false);
+      const viaSta = accessVia==='sta';
+      const ok=await askConfirm('扫描会打断当前连接','设备需要先断开 WiFi 才能扫描（已保存的凭据会保留）。'+(viaSta?'\n\n⚠ 你现在是通过路由器访问设备，断开后本页面会失去连接：请连手机到设备热点后打开 192.168.4.1 继续。':''),'断开并扫描');
+      if(!ok) return;
+      scanAnim(true);
+      r=await fetch('/api/wifi/disconnect',{method:'POST'}); await r.json().catch(()=>({}));
+      await new Promise(res=>setTimeout(res,1200));
+      r=await fetch('/api/wifi/scan',{method:'POST'}); d=await r.json().catch(()=>({}));
+    }
+    if(!r.ok){ stopScan('⚠ '+(d.error||'扫描失败')); return; }
     pollScan();
-  }catch(e){ $('#scmsg').textContent='❌ 扫描异常'; btn.disabled=false; }
+  }catch(e){ stopScan(''); onNetError(e); }
 }
 async function pollScan(){
   clearTimeout(scanTimer);
   try{
     const d=await fetch('/api/wifi/scan').then(r=>r.json());
-    if(d.running){ $('#scmsg').textContent='扫描中…'; scanTimer=setTimeout(pollScan,1000); return; }
-    renderAps(d.aps||[], d.error);
-  }catch(e){ $('#scmsg').textContent='❌ 扫描异常'; }
-  finally{ $('#scanBtn').disabled=false; }
+    if(d.running){ scanTimer=setTimeout(pollScan,1000); return; }
+    scanAnim(false); clearTimeout(scanDeadlineTimer);
+    renderAps(d.aps||[], d.error); refresh();
+  }catch(e){ stopScan(''); onNetError(e); }
 }
 function renderAps(list, err){
   aps = list;
   $('#scmsg').textContent = err ? ('⚠ '+err) : (list.length ? `找到 ${list.length} 个网络` : '');
+  $('#aplist').classList.remove('fadein');
   if(!list.length){
     $('#aplist').className='empty-hint';
-    $('#aplist').textContent = '没有扫描到网络（可在下方手工输入名称）';
+    $('#aplist').textContent = err ? '' : '没有扫描到网络（可在下方手工输入名称）';
     return;
   }
-  $('#aplist').className='';
+  $('#aplist').className='fadein';
   $('#aplist').innerHTML = list.map((a,i)=>
     `<div class="ap">
        <div class="ap-main">
-         <span class="wifi-name">${esc(a.ssid)}${a.secure?' 🔒':''}</span>
-         <span class="wifi-rssi">${a.rssi} dBm ${'▮'.repeat(a.bars)}${'▯'.repeat(4-a.bars)}</span>
+         <span class="wifi-name">${esc(a.ssid)}${a.secure?' 🔒':' <small class="open">开放</small>'}</span>
+         <span class="wifi-rssi">${'▮'.repeat(a.bars)}${'▯'.repeat(4-a.bars)} ${a.rssi} dBm</span>
        </div>
-       <div class="ap-act">
-         ${a.secure?`<input class="pw" id="pw_${i}" type="password" placeholder="密码" autocomplete="new-password">`:''}
-         <button class="pri" onclick="connectAp(${i},${a.secure?1:0})">连接</button>
-       </div>
+       <div class="ap-act"><button class="pri" onclick="connectAp(${i})">连接</button></div>
      </div>`).join('');
 }
-// 一键连接：直接用该行的密码框（学习 artnet，省掉"先填名称再输密码"两步）
-async function connectAp(i, secure){
-  const a = aps[i];
-  if(!a) return;
-  let pass='';
-  if(secure){
-    const el=$('#pw_'+i);
-    pass = el ? el.value : '';
-    if(!pass){ setMsg('warn','请输入「'+a.ssid+'」的密码'); if(el) el.focus(); return; }
-  }
-  startConnect(a.ssid, pass, secure);
+// 点「连接」：加密网络 → 弹密码窗（R3/R4）；开放网络直接连
+function connectAp(i){
+  const a = aps[i]; if(!a) return;
+  if(!a.secure){ startConnect(a.ssid, '', false); return; }
+  openPwDlg(a.ssid, a.rssi, a.bars, pass => startConnect(a.ssid, pass, true));
+}
+// ---- 密码弹窗（R3/R4）：显示明文开关只改本页面 type；关闭即清空，密码不落任何存储（铁律 9）----
+let pwCb=null;
+function openPwDlg(ssid, rssi, bars, cb){
+  pwCb=cb;
+  $('#pwTitle').textContent='连接到 '+ssid;
+  $('#pwMeta').textContent='🔒 加密网络'+(rssi!==undefined?(' · '+'▮'.repeat(bars)+'▯'.repeat(4-bars)+' '+rssi+' dBm'):'');
+  const inp=$('#pwInput'); inp.value=''; inp.type='password'; inp.classList.remove('reveal'); $('#pwShow').checked=false;
+  const d=$('#pwDlg'); if(!d.open){ try{ d.showModal(); }catch(e){} }
+  setTimeout(()=>inp.focus(),50);
+}
+function pwDlgSubmit(){ const v=$('#pwInput').value; const cb=pwCb; const d=$('#pwDlg'); if(d.open) d.close(); pwCb=null; $('#pwInput').value=''; if(cb) cb(v); }
+function bindPwToggle(chkId, inputId){
+  const c=$(chkId), inp=$(inputId); if(!c||!inp) return;
+  c.addEventListener('change',()=>{ inp.type=c.checked?'text':'password'; inp.classList.toggle('reveal',c.checked); });
 }
 async function connect(){
   const ssid=$('#ssid').value.trim(), pass=$('#pass').value;
@@ -578,7 +700,7 @@ async function startConnect(ssid, pass, secure){
     accepted=true;
   }catch(e){
     if(seq!==connSeq) return;
-    closeConnDlg(); setMsg('warn','❌ 连接请求失败（设备不可达？）'); return;
+    closeConnDlg(); onNetError(e); return;
   }
   if(accepted) pollConnect(seq, Date.now()+45000);
 }
@@ -731,6 +853,12 @@ async function forget(){
 refresh();
 loadEth();
 // 对话框按钮接线（不用内联 onclick：对话框是 <dialog>，事件自己接更稳）
+$('#pwOk').onclick=pwDlgSubmit;
+$('#pwCancel').onclick=()=>{ const d=$('#pwDlg'); if(d.open) d.close(); };
+$('#pwDlg').addEventListener('close',()=>{ pwCb=null; $('#pwInput').value=''; });
+$('#pwInput').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); pwDlgSubmit(); } });
+bindPwToggle('#pwShow','#pwInput'); bindPwToggle('#connPwShow','#connPw');
+$('#netlostStay').onclick=()=>{ clearInterval(netlostTick); $('#netlostCount').textContent=''; };
 $('#connCancel').addEventListener('click', cancelConnect);
 $('#connRetry').addEventListener('click', retryConnect);
 $('#connPw').addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); retryConnect(); } });
