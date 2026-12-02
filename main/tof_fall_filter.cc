@@ -90,6 +90,10 @@ void TofFallFilter::OnFrame(int64_t now_us, int mm, bool valid) {
                 fall_start_us_ = last_frame_us_ = now;
                 first_mm_ = min_mm_ = mm;
                 deadline_us_ = now + kTofSilenceUs;
+                // confirm_frames == 1（现场推荐值，真实落体常只有 1 帧在窗口内）→ **首帧即确认**。
+                // 旧实现只在 kConfirming 分支检查帧数，等于把 confirm=1 变成了 2：单帧落体永远数不到
+                // （2026-12-02 真机 tofsim drop 首跑 计数 +0，暴露的就是这条路径）。
+                if (confirm_seen_ >= params_.confirm_frames) ConfirmFall(now);
             }
             break;
 

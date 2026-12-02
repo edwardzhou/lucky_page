@@ -13,6 +13,16 @@
 // 日志 TAG 与 kLogTag 同源（串口 `tof debug` 用 esp_log_level_set(kLogTag) 切级别）
 #define TAG TofSensor::kLogTag
 
+// kDefaults 的字段顺序坑：TofFallParams 是 threshold/confirm/cooldown/trigger/**near** —— near 是第 5 个。
+// 2026-12-02 真机：初始化漏了它 → default.near_mm=0，"恢复默认"把窗口变成 0~500 mm。这里逐项锁死。
+static_assert(TofSensor::kDefaults.near_mm == TOF_NEAR_MM, "TofSensor::kDefaults.near_mm 必须等于 TOF_NEAR_MM（第 5 个字段）");
+static_assert(TofSensor::kDefaults.threshold_mm == TOF_THRESHOLD_MM, "TOF 出厂外边界必须等于 TOF_THRESHOLD_MM");
+static_assert(TofSensor::kDefaults.confirm_frames == TOF_CONFIRM_FRAMES,
+              "TOF 出厂确认帧数必须等于 TOF_CONFIRM_FRAMES");
+static_assert(TofSensor::kDefaults.cooldown_ms == TOF_COOLDOWN_MS, "TOF 出厂冷却必须等于 TOF_COOLDOWN_MS");
+static_assert(TofSensor::kDefaults.trigger == (TOF_TRIGGER_DEFAULT != 0),
+              "TOF 出厂触发开关必须等于 TOF_TRIGGER_DEFAULT");
+
 namespace {
 
 // Adafruit configSensor(VL53L0X_SENSE_HIGH_SPEED) 的门限（FixPoint1616 = 值 × 65536）
@@ -218,8 +228,15 @@ bool TofSensor::Start(const TofFallParams& params) {
     {
         Lock();
         params_ = p;
-        filter_ = TofFallFilter(p);
-        filter_.SetEventCallback([this](const TofFallEvent& ev) { OnFilterEvent(ev); });
+        // 自愈重启时**不重建**过滤器：TofFallFilter 的计数/统计/冷却基准都在成员里，重建会把 count 清零
+        // （旧实现每次 Start 都 filter_ = TofFallFilter(p)，评审里"计数保留"的日志与实现不符）
+        if (!filter_inited_) {
+            filter_ = TofFallFilter(p);
+            filter_.SetEventCallback([this](const TofFallEvent& ev) { OnFilterEvent(ev); });
+            filter_inited_ = true;
+        } else {
+            filter_.SetParams(p);
+        }
         Unlock();
     }
     // 先起任务再挂中断：队列里的事件永远有消费者
@@ -227,6 +244,11 @@ bool TofSensor::Start(const TofFallParams& params) {
         ESP_LOGW(TAG, "TOF 任务创建失败（内存不足；TOF 不可用）");
         Teardown();
         return false;
+    }
+    // 无帧监督任务：与 TOF 任务**分离** —— 传感器静默或 TOF 任务本身卡死时，它仍能判停滞并请求恢复
+    if (xTaskCreate(&TofSensor::WatchEntry, "tof_watch", kWatchStack, this, kTaskPrio - 1, &watch_task_) != pdPASS) {
+        ESP_LOGW(TAG, "TOF 监督任务创建失败（无帧停滞不会自动恢复；其余功能不受影响）");
+        watch_task_ = nullptr;
     }
 
     // ④ 启动背靠背连续测距（StartMeasurement 内部按阈值模式检查是否需要整表；两阈值 ≤255 → 不灌表，20 ms 预算保住）
@@ -275,6 +297,12 @@ bool TofSensor::Start(const TofFallParams& params) {
     }
     handler_added_ = true;
     xQueueReset(queue_);
+    // 停滞判定的起点：就绪时刻 + 最近帧 = 现在（此后 1.5 s 没有新帧才会判，2 s 守卫内不判）
+    {
+        const int64_t now_us = esp_timer_get_time();
+        ready_since_us_.store(now_us);
+        last_frame_us_.store(now_us);
+    }
     ready_.store(true);
     ESP_LOGI(TAG,
              "TOF 就绪：SDA=G%d SCL=G%d INT=G%d(下降沿)，型号 0x%02X rev %d.%d，SPAD %u%s，预算 %d µs，"
@@ -312,6 +340,10 @@ void TofSensor::Teardown() {
         vTaskDelete(task_);
         task_ = nullptr;
     }
+    if (watch_task_ != nullptr) {
+        vTaskDelete(watch_task_);
+        watch_task_ = nullptr;
+    }
     if (handler_added_) {
         gpio_isr_handler_remove(TOF_INT_GPIO);
         handler_added_ = false;
@@ -345,15 +377,25 @@ void TofSensor::TaskEntry(void* arg) { static_cast<TofSensor*>(arg)->TaskLoop();
 
 void TofSensor::TaskLoop() {
     Edge e;
+    // 队列里的每一条都要**真正处理**：kind=1 是 tofsim 注入帧，kind=0 是 ISR 沿（读一帧）
+    // ⚠ ISR 沿要过**读闸门**（2026-12-02 真机三层事实）：
+    //   ① 不处理沿 → 帧全靠 INT 常低自愈 50 ms 轮询，只有 ~22 fps，且 tofsim 永远不通过；
+    //   ② 每个沿都读 → 233 fps（20 ms 预算物理上限 50 fps）：一次拉低弹跳出多个沿；
+    //   ③ 只合并"读完成前"的沿 → 仍 69 fps（= 每周期 ≈14 ms ≈ 一次 ST API 读帧的 I2C 总时长）：
+    //      **每次 I2C 事务都在 INT 线上耦合出一个毛刺沿** → 立刻再读 → 再耦合，自持循环，
+    //      最终 I2C 超时 → 降级。
+    //   判据：两次真实「测量就绪」间隔 ≥ 时序预算 → 距上次读开始不足 kTofMinReadGapUs 的沿一律忽略。
+    auto handle = [&](const Edge& ev) {
+        if (ev.kind == 1) {
+            FeedFrame(ev.t_us, ev.mm, ev.valid != 0);
+            return;
+        }
+        if (ev.t_us < read_gate_us_.load()) return;   // 毛刺/重复沿：距上次读开始太近
+        ReadFrame(ev.t_us);
+    };
     for (;;) {
         // 每个沿 = 一帧（阈值模式下传感器每帧最多触发一次；清中断后下一帧才会再触发）
-        while (xQueueReceive(queue_, &e, 0) == pdTRUE) {
-            if (e.kind == 1) {
-                FeedFrame(e.t_us, e.mm, e.valid != 0);
-            } else {
-                ReadFrame(e.t_us);
-            }
-        }
+        while (xQueueReceive(queue_, &e, 0) == pdTRUE) handle(e);
         // 自愈（2026-12-02 真机踩到）：基线读之后传感器会马上再次拉低 INT，若那一下的沿丢失
         // （挂 ISR 窗口 / 队列 reset），GPIO1 就常低、再也不来下降沿 → 任务永久阻塞。
         // 这里兜底：INT 已拉低但 >50 ms 没读到新帧 → 主动读一帧并清中断。
@@ -383,12 +425,67 @@ void TofSensor::TaskLoop() {
             if (wait_ms < 50) ticks = wait_ms == 0 ? 1 : pdMS_TO_TICKS(wait_ms);
             if (ticks == 0) ticks = 1;
         }
-        xQueueReceive(queue_, &e, ticks);   // 结果不重要：回到①处理（超时则由"已到期"分支 tick）
+        // ⚠ 阻塞接收成功 = 元素**已经被取走**，必须在这里处理，不能"回到①再取"。
+        //   旧写法丢弃返回值，等于把每一个唤醒任务的沿都吞掉：真实帧全靠上面 INT 常低自愈在 50 ms 粒度
+        //   轮询才出得来（实测只有 ~22 fps），而 tofsim 的注入沿不会拉低 INT → 永远没人救，真机上
+        //   tofsim 从来没通过（2026-12-02 评审 tof-stall-and-page-fix P4）。
+        //   处理完仍回到循环顶部：先清空队列再算到期（铁律 38）。
+        if (xQueueReceive(queue_, &e, ticks) == pdTRUE) handle(e);   // 超时则由"已到期"分支 tick
+    }
+}
+
+// ============================================================================
+// 无帧监督：独立任务，500 ms 检查一次「距最近一帧多久」
+// ============================================================================
+void TofSensor::WatchEntry(void* arg) { static_cast<TofSensor*>(arg)->WatchLoop(); }
+
+void TofSensor::WatchLoop() {
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        if (!ready_.load() || injecting_.load()) continue;   // 未就绪 / tofsim 自检中不判
+        const int64_t now = esp_timer_get_time();
+        const int64_t last = last_frame_us_.load();
+        if (!TofFrameStalled(now, last, ready_since_us_.load(), kTofStallGuardUs, kTofStallUs)) continue;
+        ++stalls_;
+        OnStall((now - last) / 1000);
+    }
+}
+
+// 判为静默停滞：**不取锁、不做 I2C** —— TOF 任务可能正卡在 I2C/互斥锁上，这里只能标记 + 请求恢复。
+void TofSensor::OnStall(int64_t age_ms) {
+    if (degraded_.exchange(true)) return;   // 已在降级/自愈流程里
+    ready_.store(false);
+    ESP_LOGE(TAG,
+             "TOF 停滞：%lld ms 没有新帧（INT 电平=%d，帧 %u，I2C 失败累计 %u）→ 传感器可能被电源跌落/总线毛刺"
+             "打进不测距状态（I2C 仍应答，所以不会触发 I2C 失败降级）；准备硬复位重试。抽奖/打印/网络不受影响",
+             (long long)age_ms, gpio_get_level(static_cast<gpio_num_t>(TOF_INT_GPIO)),
+             static_cast<unsigned>(frames_.load()), static_cast<unsigned>(tof_i2c::Errors()));
+    if (handler_added_) {
+        gpio_isr_handler_remove(TOF_INT_GPIO);
+        handler_added_ = false;
+    }
+    RequestRecoverTask();
+}
+
+// 创建 3 s 后的恢复任务（Teardown + Start；Start 会先拉 XSHUT 硬复位）。并发请求只保留一个。
+void TofSensor::RequestRecoverTask() {
+    if (recover_requested_.exchange(true)) return;
+    if (xTaskCreate(&TofSensor::RecoverEntry, "tof_recover", 4608, this, kTaskPrio, nullptr) != pdPASS) {
+        recover_requested_.store(false);
+        ESP_LOGW(TAG, "TOF 自愈任务创建失败（保持降级；重启可恢复）");
+        return;
+    }
+    if (TOF_XSHUT_GPIO >= 0) {
+        ESP_LOGW(TAG, "TOF 3 s 后自动硬复位重试（XSHUT=G%d）", static_cast<int>(TOF_XSHUT_GPIO));
+    } else {
+        ESP_LOGW(TAG, "TOF 3 s 后软件重新初始化（本板无 XSHUT，卡死的传感器可能仍需断电）");
     }
 }
 
 void TofSensor::ReadFrame(int64_t t_us) {
     if (!impl_ || !ready_.load()) return;
+    // 读闸门从读**开始**算：读期间（I2C 事务耦合）和读完瞬间冒出来的沿都落在这道门里
+    read_gate_us_.store(esp_timer_get_time() + kTofMinReadGapUs);
     VL53L0X_RangingMeasurementData_t data{};
     bool ok = false;
     VL53L0X_Error st = VL53L0X_ERROR_NONE;
@@ -503,14 +600,7 @@ void TofSensor::Degrade(const char* why) {
     // 不关总线、不删任务：Status 仍能报降级原因；任务阻塞在空队列上，零 CPU
     // 自愈（2026-12-02 真机：模块 I2C 偶发超时 → 降级后不恢复就只能人工拔电）：
     // 3 s 后整机重建（Teardown + Start），Start 会先拉 XSHUT 硬复位传感器
-    if (TOF_XSHUT_GPIO >= 0 && !recover_requested_.exchange(true)) {
-        if (xTaskCreate(&TofSensor::RecoverEntry, "tof_recover", 4608, this, kTaskPrio, nullptr) != pdPASS) {
-            recover_requested_.store(false);
-            ESP_LOGW(TAG, "TOF 自愈任务创建失败（保持降级）");
-        } else {
-            ESP_LOGW(TAG, "TOF 3 s 后自动硬复位重试（XSHUT=G%d）", static_cast<int>(TOF_XSHUT_GPIO));
-        }
-    }
+    RequestRecoverTask();
 }
 
 void TofSensor::RecoverEntry(void* arg) {
@@ -574,6 +664,11 @@ TofSensor::TofStatus TofSensor::Status() const {
     s.frames = frames_.load();
     s.i2c_errors = tof_i2c::Errors();
     s.queue_overflow = overflow_.load();
+    s.stalls = stalls_.load();
+    {
+        const int64_t lf = last_frame_us_.load();
+        s.last_frame_age_ms = (lf > 0) ? (esp_timer_get_time() - lf) / 1000 : -1;
+    }
     s.stream = stream_.load();
     s.injecting = injecting_.load();
     s.int_level = int_level_.load();
@@ -625,6 +720,20 @@ bool TofSensor::SetStream(bool on) {
     }
     Unlock();
     ESP_LOGI(TAG, "TOF 流式模式%s（%s）", on ? "开：每帧打一行，触发强制关闭" : "关：回到阈值中断", ok ? "ok" : "失败");
+    return ok;
+}
+
+bool TofSensor::StopRangingForTest() {
+    if (!ready_.load() || !impl_) return false;
+    if (!Lock()) return false;
+    bool ok = false;
+    if (impl_->measuring) {
+        ok = VL53L0X_StopMeasurement(&impl_->dev) == VL53L0X_ERROR_NONE;
+        impl_->measuring = false;
+    }
+    Unlock();
+    ESP_LOGW(TAG, "自检：已主动停止测距（%s）→ 期望 ~1.5 s 后判停滞、3 s 后自动恢复（观察 tof 停滞次数 +1）",
+             ok ? "ok" : "失败");
     return ok;
 }
 

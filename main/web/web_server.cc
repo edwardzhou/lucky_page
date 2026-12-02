@@ -1664,6 +1664,8 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(root, "scl", st.scl);
     cJSON_AddNumberToObject(root, "pin_int", st.pin_int);
     cJSON_AddNumberToObject(root, "model_id", st.model_id);
+    cJSON_AddNumberToObject(root, "rev_major", st.rev_major);
+    cJSON_AddNumberToObject(root, "rev_minor", st.rev_minor);
     cJSON_AddNumberToObject(root, "near_mm", st.params.near_mm);
     cJSON_AddNumberToObject(root, "threshold_mm", st.params.threshold_mm);
     cJSON_AddNumberToObject(root, "confirm_frames", st.params.confirm_frames);
@@ -1697,7 +1699,12 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(s, "frames_total", (double)p.frames_total);
     cJSON_AddNumberToObject(s, "last_mm", st.last_mm);
     cJSON_AddNumberToObject(s, "last_status", st.last_status);
+    // ⚠ 页面用 status.last_valid 判"有效距离/无目标"：漏掉这个字段会让页面**永远显示无目标**
+    //   （2026-12-02 真机现场：拿着物体也没反应；demo.js mock 有这个字段，所以离线校验是绿的）
+    cJSON_AddBoolToObject(s, "last_valid", st.last_valid);
     cJSON_AddBoolToObject(s, "last_below", p.last_below);
+    cJSON_AddNumberToObject(s, "last_frame_age_ms", (double)st.last_frame_age_ms);
+    cJSON_AddNumberToObject(s, "stalls", (double)st.stalls);
     cJSON_AddNumberToObject(s, "last_sig_mcps", st.last_sig_mcps);
     cJSON_AddNumberToObject(s, "last_amb_mcps", st.last_amb_mcps);
     cJSON_AddNumberToObject(s, "last_spads", st.last_spads);

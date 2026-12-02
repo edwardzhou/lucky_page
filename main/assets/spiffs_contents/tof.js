@@ -48,13 +48,16 @@
   // ---------- 渲染 ----------
   function renderStatus(d){
     const s=(d&&d.status)||{},ready=!!(d&&d.ready);
+    const ageMs=num(s.last_frame_age_ms),stalled=ready&&ageMs>1500;   // 与固件 kTofStallUs 同口径
     $('readyChip').textContent=ready?'传感器就绪':(d&&d.degraded)?'运行中降级':'未就绪';$('readyChip').className='chip'+(ready?'':' warn');
-    $('stateChip').textContent=ready?(s.state||'—'):'—';
+    $('stateChip').textContent=ready?(stalled?'停滞':(s.state||'—')):'—';
+    $('stateChip').className='chip'+(stalled?' warn':'');
     $('trigChip').textContent=!!(d&&d.trigger)?'触发抽奖：开':'触发抽奖：关';$('trigChip').className='chip'+(d&&d.trigger?' warn':'');
     $('winLabel').textContent=num(d&&d.near_mm)+' ~ '+num(d&&d.threshold_mm)+' mm';
     const valid=!!s.last_valid,mm=num(s.last_mm);
     const dv=$('distV');
-    if(!ready){dv.textContent='—';dv.className='tof-dist no-target';$('distSub').textContent='传感器未就绪'}
+    if(!ready){dv.textContent='—';dv.className='tof-dist no-target';$('distSub').textContent=(d&&d.degraded)?'传感器降级，正在自动复位…':'传感器未就绪'}
+    else if(stalled){dv.textContent='停滞';dv.className='tof-dist no-target';$('distSub').textContent='已 '+(ageMs/1000).toFixed(1)+' 秒没有新帧，看门狗将自动复位传感器'}
     else if(!valid){dv.textContent='无目标';dv.className='tof-dist no-target';$('distSub').textContent='回波 '+(num(s.last_sig_mcps)).toFixed(2)+' Mcps · 环境 '+(num(s.last_amb_mcps)).toFixed(2)+' Mcps · SPAD '+num(s.last_spads)}
     else{dv.textContent=mm+' mm';dv.className='tof-dist'+(s.last_below?' in-window':'');$('distSub').textContent='有效 · 回波 '+(num(s.last_sig_mcps)).toFixed(2)+' Mcps · 环境 '+(num(s.last_amb_mcps)).toFixed(2)+' Mcps · SPAD '+num(s.last_spads)+(s.last_below?' · 在触发窗口内':' · 窗口外')}
     $('countV').textContent=ready?String(num(s.count)):'—';
@@ -62,6 +65,7 @@
     $('glitchV').textContent=ready?(num(s.glitches)+' / '+num(s.suppressed)):'—';
     $('framesV').textContent=ready?(num(s.frames_total)+' / '+num(s.interrupts)):'—';
     $('errV').textContent=ready?(num(s.i2c_errors)+' / '+num(s.queue_overflow)):'—';
+    $('stallV').textContent=num(s.stalls)+' 次';
     $('lastV').textContent=ready&&num(s.last_start_s)>=0?('开机 '+num(s.last_start_s).toFixed(3)+' 秒起，'+num(s.last_frames)+' 帧，首帧 '+num(s.last_first_mm)+' mm，最近 '+num(s.last_min_mm)+' mm，历时 '+num(s.last_duration_ms).toFixed(0)+' ms'):'尚无';
     const hex=n=>num(n).toString(16).toUpperCase().padStart(2,'0');
     $('pinV').textContent=('SDA G'+num(d&&d.sda)+' / SCL G'+num(d&&d.scl)+' / INT G'+num(d&&d.pin_int))+(ready&&num(d&&d.model_id)?' · 0x'+hex(d.model_id)+' rev '+num(d&&d.rev_major)+'.'+num(d&&d.rev_minor):'');

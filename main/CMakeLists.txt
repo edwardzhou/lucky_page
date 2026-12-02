@@ -43,6 +43,7 @@ idf_component_register(
         "reset_gesture.cc"
         "ir_pass_counter.cc"
         "tof_fall_filter.cc"
+        "tof_stall_watch.cc"
         "nvs_saver.cc"
         "page_mapping.cc"
         "page_adjust.cc"

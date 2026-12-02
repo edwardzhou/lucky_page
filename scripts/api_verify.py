@@ -207,7 +207,8 @@ if code == 200:
     code2, data2, _ = call("GET", "/api/status")
     check("校时后 /api/status time_synced 或 now 合理", code2 == 200 and b"now" in data2)
 
-print("\n⑤c 红外计数时间参数（specs/2026-11-28-ir-params-ui；可逆：改 → 读回 → 还原；负例不落库）")code, data, _ = call("GET", "/api/ir")
+print("\n⑤c 红外计数时间参数（specs/2026-11-28-ir-params-ui；可逆：改 → 读回 → 还原；负例不落库）")
+code, data, _ = call("GET", "/api/ir")
 ir0 = json.loads(data) if code == 200 else None
 check("GET /api/ir 含参数/默认值/状态", ir0 is not None and "min_block_us" in ir0 and "defaults" in ir0
       and "edge_rate" in ir0.get("status", {}), f"HTTP {code}: {data[:120]!r}")
@@ -239,18 +240,33 @@ check("GET /api/tof 含参数/范围/状态", tof0 is not None and all(k in tof0
 if tof0 is not None:
     check("TOF 状态含 state/count/i2c_errors",
           all(k in tof0.get("status", {}) for k in ("state", "count", "i2c_errors", "interrupts")), f"{tof0.get('status')}")
-    check("TOF 阈值出厂值在范围内（≤255 是硬约束）",
-          50 <= tof0.get("threshold_mm", 0) <= 255, f"threshold_mm={tof0.get('threshold_mm')}")
-    check("TOF 触发默认关（安全：误触发会翻页+出票）", tof0.get("trigger") in (False, 0), f"trigger={tof0.get('trigger')}")
-expect_status("PUT /api/tof 阈值越界(300) → 400", "PUT", "/api/tof", 400, json.dumps({"threshold_mm": 300}))
+    # ⚠ 2026-12-02 修正三条过时断言（评审 tof-stall-and-page-fix P7）：
+    #   a) 阈值早已是**软件窗口**（50~2000，出厂 500），不再受硬件阈值 255 限制 → 按 range 判，不再写死 ≤255；
+    #   b) 「触发默认关」是**出厂值**的安全约束（defaults.trigger），不是对用户现场配置的断言 —— 用户把触发打开是合法的；
+    #   c) 旧负例 threshold_mm=300 在软件窗口下是**合法值**，这条"负例"真的把设备阈值改成了 300 并落了 NVS
+    #      （本机踩到，需手工还原）→ 负例改用真正越界的 3000（> range 上限 2000）。
+    check("TOF 阈值在接口给出的范围内（软件窗口 50~2000）",
+          tof0["range"]["threshold_mm_min"] <= tof0.get("threshold_mm", 0) <= tof0["range"]["threshold_mm_max"],
+          f"threshold_mm={tof0.get('threshold_mm')} range={tof0.get('range')}")
+    check("TOF 触发出厂默认关（安全：误触发会翻页+出票）",
+          tof0.get("defaults", {}).get("trigger") in (False, 0), f"defaults.trigger={tof0.get('defaults', {}).get('trigger')}")
+    check("TOF 出厂窗口含内边界（kDefaults.near_mm 曾漏初始化为 0）",
+          tof0.get("defaults", {}).get("near_mm", 0) > 0, f"defaults.near_mm={tof0.get('defaults', {}).get('near_mm')}")
+    check("TOF 状态含页面依赖的 last_valid（漏了它页面永远显示无目标）",
+          "last_valid" in tof0.get("status", {}) and "last_frame_age_ms" in tof0.get("status", {}),
+          f"{sorted(tof0.get('status', {}).keys())}")
+expect_status("PUT /api/tof 阈值越界(3000 > 2000) → 400", "PUT", "/api/tof", 400, json.dumps({"threshold_mm": 3000}))
+expect_status("PUT /api/tof 内边界 ≥ 外边界 → 400", "PUT", "/api/tof", 400, json.dumps({"near_mm": tof0["threshold_mm"] if tof0 else 500}))
 expect_status("PUT /api/tof 确认帧=0 → 400", "PUT", "/api/tof", 400, json.dumps({"confirm_frames": 0}))
 expect_status("PUT /api/tof 非整数 → 400", "PUT", "/api/tof", 400, json.dumps({"cooldown_ms": 1.5}))
 expect_status("PUT /api/tof 空体 → 400", "PUT", "/api/tof", 400, "{}")
 if tof0 is not None:
     back = json.loads(call("GET", "/api/tof")[1])
     check("负例未改动 TOF 参数", back.get("threshold_mm") == tof0["threshold_mm"]
-          and back.get("confirm_frames") == tof0["confirm_frames"],
-          f"读回 {back.get('threshold_mm')}/{back.get('confirm_frames')}")
+          and back.get("confirm_frames") == tof0["confirm_frames"]
+          and back.get("near_mm") == tof0["near_mm"] and back.get("trigger") == tof0["trigger"],
+          f"读回 {back.get('near_mm')}~{back.get('threshold_mm')}/{back.get('confirm_frames')}/trig={back.get('trigger')}"
+          f"（原 {tof0['near_mm']}~{tof0['threshold_mm']}/{tof0['confirm_frames']}/trig={tof0['trigger']}）")
 
 print("\n⑤b 行程偏移调整（标定「页码调整模式」；改完必须还原）")
 code, data, _ = call("GET", "/api/adjust")

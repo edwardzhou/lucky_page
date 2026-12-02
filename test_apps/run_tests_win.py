@@ -40,7 +40,11 @@ def latest_tool_dir(tool, suffix=""):
     root = os.path.join(TOOLS_PATH, tool)
 
     def key(name):
-        m = re.match(r"\d+(\.\d+)*", name)
+        # ⚠ 必须是 search 而不是 match：Windows 工具目录名形如 "esp-15.2.0_20251204"（以 esp- 开头），
+        #   用 re.match 锚在开头会全部失配 → 所有目录 key 相同 → max() 取到 os.listdir 的第一个，
+        #   本机就曾因此选中旧的 esp-14.2.0 工具链（IDF 6.1 要求 esp-15.2.0），CMake 直接报
+        #   "Tool doesn't match supported version"。取名字里**第一段**版本号即可。
+        m = re.search(r"\d+(\.\d+)*", name)
         return [int(x) for x in m.group(0).split(".")] if m else []
 
     dirs = [d for d in os.listdir(root) if re.search(r"\d", d)]

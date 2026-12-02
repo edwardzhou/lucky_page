@@ -54,6 +54,7 @@ set(MAIN_SOURCES
     "${MAIN_DIR}/reset_gesture.cc"
     "${MAIN_DIR}/ir_pass_counter.cc"    # 红外避障物体经过计数纯逻辑（驱动层 ir/ir_sensor 不上宿主）
     "${MAIN_DIR}/tof_fall_filter.cc"    # VL53L0X 落体检测纯逻辑（驱动层 tof/tof_sensor + ST API 不上宿主）
+    "${MAIN_DIR}/tof_stall_watch.cc"    # VL53L0X 静默停滞判据纯逻辑（看门狗门限，上片上单测）
     "${MAIN_DIR}/network/ethernet.cc"    # 单测宿主=默认板型 → 编译为桩（无以太网），接口形状可测
     "${MAIN_DIR}/settings.cc"
     "${MAIN_DIR}/page_mapping.cc"

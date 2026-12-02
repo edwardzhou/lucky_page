@@ -108,6 +108,26 @@ TEST(TofFallFilter, ConsecutiveBelowFramesCountOnce) {
     EXPECT_TRUE(e.want_trigger);                      // 已过开机守卫、无前次下落、trigger=true
 }
 
+// ---- 2b. confirm_frames=1：首帧 below 立即计数（现场推荐值；真实落体常只有 1 帧在窗口内）
+//      旧实现只在 kConfirming 分支检查帧数 → confirm=1 实际要 2 帧，单帧落体永远数不到（真机踩到）
+TEST(TofFallFilter, ConfirmFramesOneCountsOnFirstFrame) {
+    TofFallFilter f(W(200, 500, 1, 2000, true));
+    Recorder r(f);
+    f.SyncInitial(0, false);
+
+    f.OnFrame(5000 * kMs, 300, true);                 // 窗口内首帧
+    EXPECT_EQ(1, f.Snapshot().count);
+    EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
+    EXPECT_EQ(1, f.Snapshot().in_fall_frames);
+    EXPECT_EQ(1, (int)r.size());
+    EXPECT_EQ(static_cast<int>(Kind::kFallStart), static_cast<int>(r.At(0).kind));
+    EXPECT_EQ(300, r.At(0).first_mm);
+
+    f.OnTick(5000 * kMs + kTofSilenceUs);             // 单帧后静默满 → 结束
+    EXPECT_EQ(1, f.Snapshot().count);
+    EXPECT_EQ(1, f.Snapshot().passes_ended);
+}
+
 // ---- 3. 持续 6 帧 below 只计 1 次；静默满 60 ms → 结束，duration = 末帧 − 首帧 ----
 TEST(TofFallFilter, SustainedBelowCountsOnceAndEndsOnSilence) {
     TofFallFilter f(P());

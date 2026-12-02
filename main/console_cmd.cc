@@ -1012,6 +1012,18 @@ static void CmdTof(const char* arg) {
         CmdTofXshut();
         return;
     }
+    if (strncmp(arg, "simstall", 8) == 0) {
+        if (tof == nullptr || !tof->ready()) {
+            printf("TOF 未就绪（看启动日志 TofFall）\n");
+            return;
+        }
+        if (!tof->StopRangingForTest()) {
+            printf("自检失败（未就绪 / 取锁失败）\n");
+            return;
+        }
+        printf("已主动停止测距：约 1.5 s 后应判停滞，3 s 后自动硬复位恢复；用 tof 看「停滞自愈」+1\n");
+        return;
+    }
     if (strncmp(arg, "set", 3) == 0) {
         CmdTofSet(arg + 3);
         return;
@@ -1089,10 +1101,11 @@ static void CmdTof(const char* arg) {
            TofFallStateName(p.state), (long long)p.count, (long long)p.passes_ended, p.confirm_seen,
            (long long)p.in_fall_frames, (long long)p.glitches, (long long)p.suppressed, (long long)st.frames,
            (long long)st.interrupts);
+    const bool in_window = st.last_valid && st.last_mm >= st.params.near_mm && st.last_mm <= st.params.threshold_mm;
     printf("  最近一帧: %d mm  %s  回波 %.2f Mcps  环境 %.2f Mcps  SPAD %d%s\n", st.last_mm,
            st.last_status < 0 ? "未读" : (st.last_valid ? "有效" : "无效（无目标/超量程）"),
            (double)st.last_sig_mcps, (double)st.last_amb_mcps, st.last_spads,
-           (st.last_valid && st.last_mm < st.params.threshold_mm) ? "  ← 在阈值区内" : "");
+           in_window ? "  ← 在触发窗口内" : "");
     if (p.last_start_us >= 0) {
         printf("  上次下落: 开机 %lld.%03lld s 起，%d 帧，首帧 %d mm 最近 %d mm，历时 %lld ms\n",
                (long long)(p.last_start_us / 1000000), (long long)((p.last_start_us / 1000) % 1000), p.last_frames,
@@ -1102,8 +1115,14 @@ static void CmdTof(const char* arg) {
     }
     printf("  I2C 失败累计=%lld  队列溢出=%lld  任务栈余量=%u B%s\n", (long long)st.i2c_errors,
            (long long)st.queue_overflow, st.stack_high_water, st.queue_overflow ? "（>0：任务被卡）" : "");
+    if (st.last_frame_age_ms >= 0) {
+        printf("  最近帧年龄=%lld ms%s  停滞自愈=%u 次\n", (long long)st.last_frame_age_ms,
+               st.last_frame_age_ms > (kTofStallUs / 1000) ? "（⚠ 已停滞）" : "", (unsigned)st.stalls);
+    } else {
+        printf("  最近帧年龄=未读  停滞自愈=%u 次\n", (unsigned)st.stalls);
+    }
     printf("  队列待处理=%d  任务状态=%d（0=运行 1=就绪 2=阻塞 3=挂起 4=已删）\n", st.queue_waiting, st.task_state);
-    printf("  用法: tof stream on|off（真机标定）| tof reset | tof trigger on|off | tof scan（I2C 诊断）\n");
+    printf("  用法: tof stream on|off（真机标定）| tof reset | tof trigger on|off | tof scan | tof simstall（停滞自愈自检）\n");
     printf("        tofsim drop|glitch|double|hold（注入模拟帧序列自检计数逻辑，不接模块也能验）\n");
 }
 
@@ -1118,63 +1137,84 @@ static void CmdTofSim(const char* arg) {
     struct Wave {
         const char* name;
         const char* desc;
-        int expect_count;
-        int expect_glitches;
-        int expect_suppressed;   // 冷却 > 0 时
     };
+    // 期望值在下面按**当前参数**现算（不再写死在表里）：
+    //   2026-12-02 真机：表里写死 150~200 mm 是旧窗口 [0,250] 的距离，换成现场窗口 200~500 后 hold 一个都落不进窗；
+    //   glitch 的「毛刺 +1」只对 confirm ≥ 2 成立 —— confirm=1 时单帧 below 按设计就该计数。
     static const Wave waves[] = {
-        {"drop", "N 帧 below（200→150 mm）@20 ms，然后静默 → 一次下落", 1, 0, 0},
-        {"glitch", "1 帧 below + 1 帧 above(400 mm) → 毛刺", 0, 1, 0},
-        {"double", "两次下落间隔 ≈ 0.3 s（< 冷却）→ 计 2、第二次触发被抑制", 2, 0, 1},
-        {"hold", "N+6 帧 below 持续 → 只计 1 次", 1, 0, 0},
+        {"drop", "N 帧窗内（中点附近递减）@20 ms，然后静默 → 一次下落"},
+        {"glitch", "1 帧窗内 + 1 帧窗外 → confirm≥2 算毛刺；confirm=1 首帧即计 1 次"},
+        {"double", "两次下落间隔 ≈ 0.3 s（< 冷却）→ 计 2、第二次触发被抑制"},
+        {"hold", "N+6 帧窗内持续 → 只计 1 次"},
     };
     const Wave* w = nullptr;
     for (const auto& x : waves) {
         if (strcmp(arg, x.name) == 0) w = &x;
     }
     if (w == nullptr) {
-        printf("用法: tofsim <波形>（当前参数：连续 %d 帧 / 冷却 %d ms）：\n", tof->Params().confirm_frames,
-               tof->Params().cooldown_ms);
-        for (const auto& x : waves) printf("  tofsim %-7s %s → 期望计数 +%d\n", x.name, x.desc, x.expect_count);
+        const TofFallParams pu = tof->Params();
+        printf("用法: tofsim <波形>（当前参数：窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms）：\n", pu.near_mm,
+               pu.threshold_mm, pu.confirm_frames, pu.cooldown_ms);
+        for (const auto& x : waves) printf("  tofsim %-7s %s\n", x.name, x.desc);
         return;
     }
-    const TofSensor::TofStatus pre = tof->Status();
-    const int confirm = pre.params.confirm_frames;
+    const TofFallParams prm = tof->Params();
+    const int confirm = prm.confirm_frames;
     const int n = confirm + 2 > 4 ? confirm + 2 : 4;   // below 帧数：至少 4，且比确认帧数多 2
-    const int expect_suppressed = pre.params.cooldown_ms > 0 ? w->expect_suppressed : 0;
+    // 距离一律按**当前窗口**取：中点附近递减，步长 ≤ 窗宽/8，保证 n 帧都落在 [near, far] 内
+    const int near_mm = prm.near_mm, far_mm = prm.threshold_mm;
+    const int mid = near_mm + (far_mm - near_mm) / 2;
+    const int step = (far_mm - near_mm) / 8 < 10 ? (far_mm - near_mm) / 8 : 10;
+    const int above = far_mm + 100;                        // 有效但在窗外
+    // 期望值（按当前 confirm 现算）
+    int expect_count = 1, expect_glitches = 0;
+    if (strcmp(w->name, "glitch") == 0) {
+        expect_count = confirm >= 2 ? 0 : 1;
+        expect_glitches = confirm >= 2 ? 1 : 0;
+    } else if (strcmp(w->name, "double") == 0) {
+        expect_count = 2;
+    }
+    const int expect_suppressed = (prm.cooldown_ms > 0 && strcmp(w->name, "double") == 0) ? 1 : 0;
     auto frame = [tof](int mm, bool valid) {
         tof->InjectFrame(mm, valid);
         vTaskDelay(pdMS_TO_TICKS(20));
     };
     auto silent = [](int ms) { vTaskDelay(pdMS_TO_TICKS(ms)); };
-    auto fall = [&](int base_mm) {
-        for (int i = 0; i < n; ++i) frame(base_mm - i * 10, true);
+    // 从中点上方 2 步起每帧递减：中点 + 2·步 ≤ near + 窗宽/2 + 窗宽/4 < far，n 帧全在窗内
+    auto fall = [&]() {
+        const int base = (mid + step * 2 < far_mm) ? mid + step * 2 : mid;
+        for (int i = 0; i < n; ++i) frame(base - i * step, true);
     };
 
-    printf("tofsim %s：%s（注入中…，真实中断已暂停）\n", w->name, w->desc);
+    printf("tofsim %s：%s（注入中…，真实中断已暂停；当前窗口 %d~%d mm，连续 %d 帧）\n", w->name, w->desc, near_mm,
+           far_mm, confirm);
     // 夹具纪律：上一次（现实/自检）可能正在冷却期，会串扰本波形的期望值 → 先等冷却过去再注入
-    if (pre.params.cooldown_ms > 0) {
-        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(pre.params.cooldown_ms) + 300));
+    if (prm.cooldown_ms > 0) {
+        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(prm.cooldown_ms) + 300));
     }
     if (!tof->BeginInjection()) {
         printf("tofsim 正在进行中\n");
         return;
     }
+    // ⚠ 基线快照必须在 BeginInjection **之后**取：它才暂停真实中断并把过滤器归到「畅通」。
+    //   2026-12-02 真机：视场里有真实物体时，上面 2.3 s 冷却等待期间的真实落体全算进了「实际」
+    //   （期望 +1 却报 +14）—— 这是夹具错，不是判定逻辑错（与评审 46 的 irsim 同一条纪律）。
+    const TofSensor::TofStatus pre = tof->Status();
     if (strcmp(w->name, "drop") == 0) {
-        fall(200);
+        fall();
         silent(120);
     } else if (strcmp(w->name, "glitch") == 0) {
-        frame(200, true);
-        frame(400, true);
+        frame(mid, true);
+        frame(above, true);
         silent(20);
     } else if (strcmp(w->name, "double") == 0) {
-        fall(200);
+        fall();
         silent(150);
-        fall(200);
+        fall();
         silent(120);
     } else {   // hold
-        fall(150);
-        for (int i = 0; i < 6; ++i) frame(150, true);
+        fall();
+        for (int i = 0; i < 6; ++i) frame(mid, true);
         silent(120);
     }
     tof->EndInjection();
@@ -1182,9 +1222,9 @@ static void CmdTofSim(const char* arg) {
     const long long dc = (long long)post.pass.count - (long long)pre.pass.count;
     const long long dg = (long long)post.pass.glitches - (long long)pre.pass.glitches;
     const long long ds = (long long)post.pass.suppressed - (long long)pre.pass.suppressed;
-    const bool ok = dc == w->expect_count && dg == w->expect_glitches && ds == expect_suppressed;
-    printf("期望: 计数 +%d  毛刺 +%d  抑制 +%d\n实际: 计数 +%lld  毛刺 +%lld  抑制 +%lld  → %s\n", w->expect_count,
-           w->expect_glitches, expect_suppressed, dc, dg, ds, ok ? "✓ 符合" : "✗ 不符（看上方 TofFall 日志）");
+    const bool ok = dc == expect_count && dg == expect_glitches && ds == expect_suppressed;
+    printf("期望: 计数 +%d  毛刺 +%d  抑制 +%d\n实际: 计数 +%lld  毛刺 +%lld  抑制 +%lld  → %s\n", expect_count,
+           expect_glitches, expect_suppressed, dc, dg, ds, ok ? "✓ 符合" : "✗ 不符（看上方 TofFall 日志）");
 }
 
 static void CmdIr(const char* arg) {
@@ -1505,7 +1545,7 @@ static void ProcessLine(char* line) {
                    "netcfg  （网络负载配置 + 内存余量）  wstat  （WiFi 驱动收发/丢包统计）\n"
                    "ir  （红外避障物体计数：状态/统计；ir reset 清零；ir debug on|off 明细）\n"
                    "irsim fast|glitch|gaps|chatter|slow|double|hold  （注入模拟波形自检计数逻辑）\n"
-                   "tof [stream on|off|reset|trigger on|off|scan]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
+                   "tof [stream on|off|reset|trigger on|off|scan|simstall]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
                    "sndplay  sndwin  sndlose  sndtest [Hz] [ms]  sndvol <1-100>\n");
         } else if (strcmp(line, "draw") == 0) CmdDraw();
         else if (strcmp(line, "psample") == 0) CmdPsample();

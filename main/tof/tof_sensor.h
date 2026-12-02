@@ -17,6 +17,7 @@
 
 #include "boards/board_config.h"   // TOF_I2C_SDA_GPIO / SCL / INT / 参数宏（驱动层只 include 它）
 #include "tof_fall_filter.h"
+#include "tof_stall_watch.h"
 
 /// VL53L0X TOF 落体检测驱动：ST 官方 API（tof/vl53l0x_api）+ 连续测距 + 阈值中断 → GPIO 下降沿 → 队列 → 专属任务。
 ///
@@ -50,9 +51,11 @@ public:
         int64_t frames = 0;          ///< 喂给过滤器的帧数（含注入）
         int64_t i2c_errors = 0;      ///< I2C 事务失败累计（tof_i2c_bus 计数）
         int64_t queue_overflow = 0;  ///< 队列满而丢弃的事件数
+        int64_t last_frame_age_ms = -1;  ///< 距最近一帧的毫秒数（-1 = 还没有帧）—— 停滞诊断
+        uint32_t stalls = 0;         ///< 判为「静默停滞」并触发自愈的次数（运行期累计）
         bool stream = false;         ///< 流式模式
         bool injecting = false;      ///< tofsim 自检中（真实中断已暂停）
-        int int_level = -1;          ///< INT 脚当前电平
+        int int_level = -1;          ///< INT 脚当前电平（最近一次中断时的采样）
         unsigned stack_high_water = 0;  ///< 任务栈历史最低余量（字节）
         int queue_waiting = -1;      ///< 队列里待处理的沿数（-1=队列不存在）→ 判断任务是否在消费
         int task_state = -1;         ///< eTaskGetState：0=Running 1=Ready 2=Blocked 3=Suspended 4=Deleted（-1=无任务）
@@ -60,8 +63,11 @@ public:
 
     static constexpr const char* kLogTag = "TofFall";
     /// 出厂参数（board_common.h 宏；串口 tofsim 自检与网页「恢复默认」都用它）
+    /// ⚠ TofFallParams 的字段顺序是 threshold/confirm/cooldown/trigger/**near** —— near 必须显式给，
+    ///   否则会落到结构体默认 0（2026-12-02 真机：GET /api/tof 的 defaults.near_mm 返回 0，
+    ///   "恢复默认"把窗口变成 0~500 mm）。.cc 里有 static_assert 锁死它与板级宏一致。
     static constexpr TofFallParams kDefaults{TOF_THRESHOLD_MM, TOF_CONFIRM_FRAMES, TOF_COOLDOWN_MS,
-                                             TOF_TRIGGER_DEFAULT != 0};
+                                             TOF_TRIGGER_DEFAULT != 0, TOF_NEAR_MM};
 
     // ⚠ 构造/析构都只在头文件声明、在 .cc 定义：Impl 是不完整类型（pimpl），默认构造函数若在头文件 = default，
     //   实例化它的翻译单元要生成"成员构造失败时的清理路径"，会要求 Impl 完整（真机编译踩到）
@@ -91,6 +97,10 @@ public:
     /// 流式模式开关：切 GPIO 功能 NEW_MEASURE_READY（每帧一帧日志）/ 回 THRESHOLD_CROSSED_LOW。未就绪返回 false
     bool SetStream(bool on);
 
+    /// 自检：主动停止测距（`tof simstall`）。用于验证"1.5 s 无帧 → 判停滞 → 3 s 自愈"整条链路。
+    /// @return false = 未就绪/取锁失败
+    bool StopRangingForTest();
+
     /// 注入一帧（`tofsim` 自检用）：走**与 ISR 同一条队列**，自检与真实路径同代码。@return false = 队列满/未就绪
     bool InjectFrame(int mm, bool valid);
     /// 自检开始：**暂停真实中断**并让过滤器从"畅通"重新起步（计数保留）。必须与 EndInjection() 成对调用
@@ -114,6 +124,10 @@ private:
     static void IRAM_ATTR Isr(void* arg);
     static void TaskEntry(void* arg);
     void TaskLoop();
+    static void WatchEntry(void* arg);           ///< 无帧监督任务（与 TOF 任务分离：任务本身卡住也能兜底）
+    void WatchLoop();
+    void OnStall(int64_t age_ms);                ///< 判为静默停滞：标记降级 + 请求恢复（**不取锁**）
+    void RequestRecoverTask();                   ///< 创建 3 s 后的恢复任务（Teardown + Start）
     void ReadFrame(int64_t t_us);                 ///< I2C 读结果 + 清中断 + 喂过滤器
     void FeedFrame(int64_t t_us, int mm, bool valid);  ///< 喂过滤器 + 记录（持锁）
     void Tick();
@@ -131,15 +145,22 @@ private:
 
     static constexpr int kQueueLen = 32;
     static constexpr int kTaskStack = 4096;
+    static constexpr int kWatchStack = 3072;   ///< 监督任务只做时间比较与日志，栈需求小
     static constexpr int kTaskPrio = 5;      ///< 高于主循环(4)：边沿处理不被抽奖期间的主线程挡住
     static constexpr int kMaxI2cFailStreak = 5;  ///< 连续 I2C 失败 ≥5 → 降级
     static constexpr int kBootFrameWaitMs = 60;  ///< 启动后等第一帧完成再读基线（20 ms 预算 × 3）
+    /// 两次真实「测量就绪」的间隔不可能小于时序预算（20 ms）→ 距上次读开始不足此值的 ISR 沿一定是毛刺。
+    /// 取 预算 − 2 ms：一次 ST API 读帧的 I2C 总时长 ≈ 14 ms，读完瞬间耦合出的毛刺落在 ~14~16 ms，
+    /// 而真实的下一次就绪 ≥ 21 ms（预算 + 开销）—— 15 ms 的闸门真机实测挡不住（仍 70 fps 自持）。
+    static constexpr int64_t kTofMinReadGapUs = TOF_TIMING_BUDGET_US - 2000;
 
     std::unique_ptr<Impl> impl_;
     TofFallFilter filter_{kDefaults};
+    bool filter_inited_ = false;   ///< 只首次 Start 构造过滤器：自愈重启时保留计数/统计（真机日志曾谎称"计数保留"）
     std::function<void(const TofFallEvent&)> fall_cb_;
     QueueHandle_t queue_ = nullptr;
     TaskHandle_t task_ = nullptr;
+    TaskHandle_t watch_task_ = nullptr;   ///< 无帧监督任务
     SemaphoreHandle_t mutex_ = nullptr;   ///< 递归锁：串行化 ST API 访问与过滤器/状态读写
     bool handler_added_ = false;
     std::atomic<bool> ready_{false};
@@ -151,7 +172,10 @@ private:
     std::atomic<uint32_t> frames_{0};
     std::atomic<uint32_t> overflow_{0};
     std::atomic<uint32_t> i2c_fail_streak_{0};
-    std::atomic<int64_t> last_frame_us_{0};   ///< 最近一次喂帧时刻（µs）；任务自愈判据
+    std::atomic<uint32_t> stalls_{0};      ///< 静默停滞判定的次数（运行期累计，跨自愈保留）
+    std::atomic<int64_t> last_frame_us_{0};   ///< 最近一次喂帧时刻（µs）；任务自愈与监督任务共用
+    std::atomic<int64_t> read_gate_us_{0};       ///< 早于此时刻的 ISR 沿忽略（= 上次读开始 + kTofMinReadGapUs）
+    std::atomic<int64_t> ready_since_us_{0};  ///< 本次就绪时刻（µs）：停滞判定的守卫起点
     std::atomic<bool> recover_requested_{false};   ///< 降级自愈任务已在跑（避免重复创建）
     // 以下只在持锁时读写
     TofFallParams params_{kDefaults};
