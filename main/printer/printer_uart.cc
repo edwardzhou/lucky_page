@@ -18,6 +18,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "printer/printer_probe.h"
 
 #include "boards/board_config.h"
 
@@ -203,4 +204,24 @@ bool printer_uart_paper_end() {
     const int got = uart_read_bytes(PRINTER_UART_NUM, buf, sizeof(buf), pdMS_TO_TICKS(300));
     if (got != 1) return false;   // 不支持/无应答 → 不阻断出票
     return PrinterPaperEndFromStatus(buf[0]);
+}
+
+// 在位探测的一条命令：清残留 → 发 → 等 TX 完成 → 回读 → 纯函数判定。
+// 回读窗口 150 ms：真机状态应答在几十毫秒内；无应答时不要等太久（启动探测要连做 4 次）。
+static probe::Probe ProbeOne(const uint8_t* cmd, size_t n) {
+    uint8_t buf[32];
+    while (uart_read_bytes(PRINTER_UART_NUM, buf, sizeof(buf), 0) > 0) {
+    }
+    uart_write_bytes(PRINTER_UART_NUM, (const char*)cmd, n);
+    uart_wait_tx_done(PRINTER_UART_NUM, pdMS_TO_TICKS(200));
+    const int got = uart_read_bytes(PRINTER_UART_NUM, buf, sizeof(buf), pdMS_TO_TICKS(150));
+    return probe::Verdict(got);
+}
+
+int printer_uart_probe_presence(void) {
+    static const uint8_t kDleEot1[] = {0x10, 0x04, 0x01};   // 实时状态：bit3 离线 / bit5 纸尽 / bit6 出错
+    static const uint8_t kGsR1[] = {0x1D, 0x72, 0x01};      // 纸传感器
+    const probe::Probe a = ProbeOne(kDleEot1, sizeof(kDleEot1));
+    const probe::Probe b = ProbeOne(kGsR1, sizeof(kGsR1));
+    return static_cast<int>(probe::Combine(a, b));
 }

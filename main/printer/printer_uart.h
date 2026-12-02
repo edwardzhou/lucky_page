@@ -45,6 +45,11 @@ bool PrinterPaperEndFromStatus(uint8_t gs_r1);
 /// **无应答时一律返回 false**（不确定就不阻断出票 —— 有些廉价机型不支持该指令）
 bool printer_uart_paper_end();
 
+/// 在位探测（2026-12-02，设计 specs/2026-12-02-printer-presence.md）：发 DLE EOT 1 与 GS r 1 各一次并回读。
+/// 返回值 = printer_probe.h 的 probe::Probe：0 无应答 / 1 在线（任一命令 1～4 字节短应答）/ 2 线噪（悬空 RX，不算在线）。
+/// 单次最长 ≈ 2×(200+150) ms。只应在打印任务上下文调用（与发送共用 UART）。
+int printer_uart_probe_presence(void);
+
 #ifdef __cplusplus
 }
 #endif

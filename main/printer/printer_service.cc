@@ -29,6 +29,18 @@ bool PrinterService::Init(int tx_pin, int rx_pin, int baud) {
         ESP_LOGE(TAG, "打印机 UART 初始化失败 (TX=%d RX=%d %d)", tx_pin, rx_pin, baud);
         return false;
     }
+    // 在位强制态（penable 持久化）：0 自动探测 / 1 强制在线 / 2 强制禁用。
+    // 必须在建任务之前设置，ProbeOnStart 会据此跳过探测
+    const int force = Settings::GetInstance().printer_pres_force();
+    if (force == 1) {
+        present_.store(1);
+        forced_.store(true);
+        ESP_LOGI(TAG, "在位状态：强制在线（NVS printer_pforce=1；不支持状态查询的机型用）");
+    } else if (force == 2) {
+        present_.store(-1);
+        forced_.store(true);
+        ESP_LOGI(TAG, "在位状态：强制禁用（NVS printer_pforce=2；penable auto 恢复自动探测）");
+    }
     mutex_ = xSemaphoreCreateMutex();
     if (mutex_ == nullptr) return false;
     if (xTaskCreate(TaskEntry, "printer_svc", kTaskStack, this, kTaskPrio, &task_) != pdPASS) {
@@ -36,12 +48,20 @@ bool PrinterService::Init(int tx_pin, int rx_pin, int baud) {
         return false;
     }
     ready_ = true;
-    ESP_LOGI(TAG, "打印机服务就绪 (UART2 TX=%d RX=%d %d 8N1)", tx_pin, rx_pin, baud);
+    ESP_LOGI(TAG, "打印机服务就绪 (UART2 TX=%d RX=%d %d 8N1)，正在探测在位…", tx_pin, rx_pin, baud);
     return true;
 }
 
 bool PrinterService::Enqueue(const ReceiptTemplateV3& tmpl, const ReceiptParams& params) {
     if (mutex_ == nullptr) return false;
+    // 在位门禁（设计 specs/2026-12-02-printer-presence.md §5）：无信号 → 直接拒绝，不渲染、不入队。
+    // 控制器对"入队失败"已有 kSkipped → 立即 EnterDone 的路径，开奖不会被拖慢。
+    if (!printing_enabled()) {
+        skipped_no_printer_.fetch_add(1);
+        ESP_LOGW(TAG, "打印机无信号（已禁用）→ 本张跳过（累计 %d 张；串口 pprobe 重探 / penable on 强制）",
+                 skipped_no_printer_.load());
+        return false;
+    }
     if (xSemaphoreTake(mutex_, 0) != pdTRUE) return false;   // 忙即拒（单飞 D4）
     bool accepted = false;
     if (!has_pending_) {
@@ -57,8 +77,61 @@ bool PrinterService::Enqueue(const ReceiptTemplateV3& tmpl, const ReceiptParams&
     return accepted;
 }
 
+void PrinterService::SetPresent(int present, bool forced) {
+    if (present > 1) present = 1;
+    if (present < -1) present = -1;
+    present_.store(present);
+    forced_.store(forced);
+    ESP_LOGW(TAG, "在位状态手动设为 %s（%s）", present == 1 ? "在线" : present == 0 ? "探测中" : "无信号/禁用",
+             forced ? "强制，自动重探不覆盖" : "自动");
+}
+
+int PrinterService::ReprobeNow() {
+    if (!ready_.load()) return present_.load();
+    const int v = printer_uart_probe_presence();
+    present_.store(v == static_cast<int>(probe::Probe::kPresent) ? 1 : -1);
+    forced_.store(false);
+    if (present_.load() == 1) {
+        ESP_LOGI(TAG, "手动重探：打印机在线 → 打印启用");
+    } else {
+        ESP_LOGW(TAG, "手动重探：%s → 打印禁用", v == static_cast<int>(probe::Probe::kNoise) ? "只有线噪（RX 悬空？）" : "无应答");
+    }
+    return v;
+}
+
+void PrinterService::ProbeOnStart() {
+    if (forced_.load()) {   // penable 强制态：不做探测（否则会把用户的选择覆盖掉）
+        ESP_LOGI(TAG, "在位状态为强制（%s），跳过启动探测", present_.load() == 1 ? "在线" : "禁用");
+        return;
+    }
+    for (int attempt = 1; attempt <= kProbeAttempts; ++attempt) {
+        const int v = printer_uart_probe_presence();
+        if (v == static_cast<int>(probe::Probe::kPresent)) {
+            present_.store(1);
+            ESP_LOGI(TAG, "打印机在位（第 %d 次探测应答）", attempt);
+            return;
+        }
+        if (attempt < kProbeAttempts) {
+            // 等下一轮。⚠ 清除位都填 0：这里**不消费**入队通知，只是"看一眼有没有任务"——
+            // 有任务就中止探测去处理，主循环的 xTaskNotifyWait 仍能收到同一个通知位。
+            uint32_t bits = 0;
+            if (xTaskNotifyWait(0, 0, &bits, pdMS_TO_TICKS(kProbeGapMs)) == pdTRUE) {
+                present_.store(0);   // 仍未知 → 允许打印，走原路径（纸尽探测照旧）
+                ESP_LOGW(TAG, "打印机尚未应答（第 %d 次），先处理入队任务，探测中止", attempt);
+                return;
+            }
+        }
+    }
+    present_.store(-1);
+    ESP_LOGW(TAG, "打印机无应答（%d 次探测）→ 打印功能已禁用（串口 pprobe 重探 / penable on 强制；空闲每 %d s 自动重探）",
+             kProbeAttempts, kReprobeMs / 1000);
+}
+
 bool PrinterService::InitDeliveryForTest() {
     if (mutex_ == nullptr) mutex_ = xSemaphoreCreateMutex();
+    // 测试专用：只测投递层（不碰 UART、不建任务、不做在位探测）→ 视为"服务就绪、探测中"（present 默认 0 = 允许打印），
+    // 否则 2026-12-02 加的在位门禁会把投递层测试也拦掉（片上单测抓到）
+    if (mutex_ != nullptr) ready_.store(true);
     return mutex_ != nullptr;
 }
 
@@ -195,10 +268,20 @@ bool PrinterService::SendOne(const PrintJob& job) {
 
 void PrinterService::PrintTask() {
     int consecutive_fail = 0;
+    ProbeOnStart();
     while (true) {
-        // 等新任务通知（无超时阻塞，不占 CPU）
+        // 等新任务通知（无超时阻塞，不占 CPU）。
+        // 禁用中（无信号且未强制）→ 每 kReprobeMs 醒来重探一次：打印机后来接上也能自动恢复（热插拔）
         uint32_t bits = 0;
-        if (xTaskNotifyWait(0, kNotifyNewJob, &bits, portMAX_DELAY) != pdTRUE) continue;
+        const bool reprobe = present_.load() == -1 && !forced_.load();
+        const TickType_t wait = reprobe ? pdMS_TO_TICKS(kReprobeMs) : portMAX_DELAY;
+        if (xTaskNotifyWait(0, kNotifyNewJob, &bits, wait) != pdTRUE) {
+            if (printer_uart_probe_presence() == static_cast<int>(probe::Probe::kPresent)) {
+                present_.store(1);
+                ESP_LOGI(TAG, "空闲重探：打印机已应答 → 打印恢复");
+            }
+            continue;   // 超时且仍无信号：继续等（有任务入队则通知位已置，下一轮立即处理）
+        }
 
         PrintJob job;
         {
