@@ -41,7 +41,9 @@ public:
         uint8_t rev_major = 0, rev_minor = 0;
         TofFallParams params;        ///< 当前生效参数
         TofFallSnapshot pass;        ///< 过滤器快照
-        int last_mm = 0;             ///< 最近一帧距离（无效帧也记录原始值）
+        /// 对外报出的距离（串口 `tof` / `GET /api/tof`）：**无效帧（无目标/超量程）= 0**（用户要求"没探测到就为零"），
+    /// 原始的 0/8190/8191 只留在 `tof stream` 诊断日志里。是否有效看 last_valid。
+    int last_mm = 0;
         int last_status = -1;        ///< 最近一帧 RangeStatus（0 有效；-1 未读过）
         float last_sig_mcps = 0;     ///< 最近一帧回波信号率（Mcps）
         float last_amb_mcps = 0;     ///< 最近一帧环境光率（Mcps）
@@ -63,11 +65,11 @@ public:
 
     static constexpr const char* kLogTag = "TofFall";
     /// 出厂参数（board_common.h 宏；串口 tofsim 自检与网页「恢复默认」都用它）
-    /// ⚠ TofFallParams 的字段顺序是 threshold/confirm/cooldown/trigger/**near** —— near 必须显式给，
-    ///   否则会落到结构体默认 0（2026-12-02 真机：GET /api/tof 的 defaults.near_mm 返回 0，
+    /// ⚠ TofFallParams 的字段顺序是 threshold/confirm/cooldown/trigger/near/**gap_merge** —— 新字段必须显式给，
+    ///   否则会落到结构体默认（2026-12-02 真机：GET /api/tof 的 defaults.near_mm 返回 0，
     ///   "恢复默认"把窗口变成 0~500 mm）。.cc 里有 static_assert 锁死它与板级宏一致。
     static constexpr TofFallParams kDefaults{TOF_THRESHOLD_MM, TOF_CONFIRM_FRAMES, TOF_COOLDOWN_MS,
-                                             TOF_TRIGGER_DEFAULT != 0, TOF_NEAR_MM};
+                                             TOF_TRIGGER_DEFAULT != 0, TOF_NEAR_MM, TOF_GAP_MERGE_MS};
 
     // ⚠ 构造/析构都只在头文件声明、在 .cc 定义：Impl 是不完整类型（pimpl），默认构造函数若在头文件 = default，
     //   实例化它的翻译单元要生成"成员构造失败时的清理路径"，会要求 Impl 完整（真机编译踩到）

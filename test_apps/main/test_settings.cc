@@ -53,11 +53,13 @@ TEST(Settings, NetworkResetClearsOnlyNetworkFields) {
     const int sentinel_tof_thr = s.tof_thr_mm() == 500 ? 200 : s.tof_thr_mm() + 1;
     const int sentinel_tof_confirm = s.tof_confirm() == 10 ? 5 : s.tof_confirm() + 1;
     const int sentinel_tof_cool = s.tof_cool_ms() + 13;
+    const int sentinel_tof_gap = s.tof_gap_ms() == 1000 ? 1500 : s.tof_gap_ms() + 7;
     const int sentinel_tof_trig = s.tof_trigger() ^ 1;
     s.set_tof_near_mm(sentinel_tof_near);
     s.set_tof_thr_mm(sentinel_tof_thr);
     s.set_tof_confirm(sentinel_tof_confirm);
     s.set_tof_cool_ms(sentinel_tof_cool);
+    s.set_tof_gap_ms(sentinel_tof_gap);
     s.set_tof_trigger(sentinel_tof_trig);
 
     s.ResetNetworkConfig();
@@ -85,6 +87,7 @@ TEST(Settings, NetworkResetClearsOnlyNetworkFields) {
     EXPECT_EQ(sentinel_tof_thr, s.tof_thr_mm());
     EXPECT_EQ(sentinel_tof_confirm, s.tof_confirm());
     EXPECT_EQ(sentinel_tof_cool, s.tof_cool_ms());
+    EXPECT_EQ(sentinel_tof_gap, s.tof_gap_ms());
     EXPECT_EQ(sentinel_tof_trig, s.tof_trigger());
 
     // 收尾：把两个字段还原成出厂默认，避免影响后续测试/真机数据

@@ -143,6 +143,8 @@ public:
     void set_tof_confirm(int v) { tof_confirm_ = v; }
     int tof_cool_ms() const { return tof_cool_ms_; }
     void set_tof_cool_ms(int v) { tof_cool_ms_ = v; }
+    int tof_gap_ms() const { return tof_gap_ms_; }
+    void set_tof_gap_ms(int v) { tof_gap_ms_ = v; }
     int tof_trigger() const { return tof_trigger_; }
     void set_tof_trigger(int v) { tof_trigger_ = v; }
     // 打印机在位强制态（2026-12-02）：0=自动探测 / 1=强制在线（不支持状态查询的机型）/ 2=强制禁用。
@@ -268,6 +270,7 @@ private:
     int tof_near_mm_ = 200;       // 窗口内边界（近）
     int tof_confirm_ = 2;
     int tof_cool_ms_ = 2000;
+    int tof_gap_ms_ = 1000;       // 空隙合并窗口（ms）
     int tof_trigger_ = 0;
     int printer_pres_force_ = 0;   // 打印机在位强制态 0/1/2（penable 持久化）
 

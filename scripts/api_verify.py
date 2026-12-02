@@ -255,7 +255,17 @@ if tof0 is not None:
     check("TOF 状态含页面依赖的 last_valid（漏了它页面永远显示无目标）",
           "last_valid" in tof0.get("status", {}) and "last_frame_age_ms" in tof0.get("status", {}),
           f"{sorted(tof0.get('status', {}).keys())}")
+    # 2026-12-02 用户规则：没探测到 = 0；1 s 内再看到 = 同一物体（gap_merge_ms，出厂 1000）
+    check("TOF 合并窗口在范围内且出厂 1000",
+          tof0["range"]["gap_merge_ms_min"] <= tof0.get("gap_merge_ms", -1) <= tof0["range"]["gap_merge_ms_max"]
+          and tof0.get("defaults", {}).get("gap_merge_ms") == 1000,
+          f"gap_merge_ms={tof0.get('gap_merge_ms')} defaults={tof0.get('defaults', {}).get('gap_merge_ms')}")
+    check("TOF 无目标时 last_mm = 0（有目标时为实测距离）",
+          (tof0["status"].get("last_valid") is False and tof0["status"].get("last_mm") == 0)
+          or (tof0["status"].get("last_valid") is True and 0 < tof0["status"].get("last_mm", 0) <= 8000),
+          f"last_valid={tof0['status'].get('last_valid')} last_mm={tof0['status'].get('last_mm')}")
 expect_status("PUT /api/tof 阈值越界(3000 > 2000) → 400", "PUT", "/api/tof", 400, json.dumps({"threshold_mm": 3000}))
+expect_status("PUT /api/tof 合并窗口越界(99 < 100) → 400", "PUT", "/api/tof", 400, json.dumps({"gap_merge_ms": 99}))
 expect_status("PUT /api/tof 内边界 ≥ 外边界 → 400", "PUT", "/api/tof", 400, json.dumps({"near_mm": tof0["threshold_mm"] if tof0 else 500}))
 expect_status("PUT /api/tof 确认帧=0 → 400", "PUT", "/api/tof", 400, json.dumps({"confirm_frames": 0}))
 expect_status("PUT /api/tof 非整数 → 400", "PUT", "/api/tof", 400, json.dumps({"cooldown_ms": 1.5}))

@@ -3,7 +3,7 @@
 // 输入是阈值中断读到的单帧（mm / 是否有效），输出是一次下落事件（计数 + 是否触发抽奖）。
 // 这些时序边界（连续确认帧数、静默超时、冷却、开机守卫、无效帧）在真机上很难精确复现，
 // 所以把逻辑抽成纯类，用构造的帧序列逐条锁定。期望值按设计 specs/2026-12-02-vl53l0x-tof.md §8 手推。
-// 帧周期按 High-speed 20 ms 构造；静默超时 kTofSilenceUs = 60 ms（3 帧）。
+// 帧周期按 High-speed 20 ms 构造；helper 默认合并窗口 100 ms（合法下限）。
 #include <string>
 #include <vector>
 
@@ -14,6 +14,7 @@ namespace {
 constexpr int64_t kUs = 1;
 constexpr int64_t kMs = 1000 * kUs;
 constexpr int64_t kSec = 1000 * kMs;
+constexpr int64_t kGapUs = 100 * kMs;        // helper 默认 gap：既有用例的到期时刻 = 末帧 + kGapUs
 
 using Kind = TofFallEvent::Kind;
 using State = TofFallState;
@@ -36,24 +37,28 @@ private:
     std::vector<TofFallEvent> events_;
 };
 
-/// 默认参数：窗口 [0,250]（不设近边界）/ 连续 2 帧 / 冷却 2 s / 触发开
-TofFallParams P(int thr = 250, int confirm = 2, int cool_ms = 2000, bool trig = true) {
+/// 默认参数：窗口 [0,250]（不设近边界）/ 连续 2 帧 / 冷却 2 s / 触发开 / 合并窗口 60 ms
+/// （100 ms = 合法下限，让既有用例时序最接近旧值；用户规则是出厂 1000 ms，见下方 GapMerge* 用例）
+/// ⚠ 不能用 60：低于下限会被 TofFallFilter 构造函数按"非法回落出厂"整组换成默认，时序全错（真机踩到）
+TofFallParams P(int thr = 250, int confirm = 2, int cool_ms = 2000, bool trig = true, int gap_ms = 100) {
     TofFallParams p;
     p.threshold_mm = thr;
     p.confirm_frames = confirm;
     p.cooldown_ms = cool_ms;
     p.trigger = trig;
+    p.gap_merge_ms = gap_ms;
     return p;
 }
 
 /// 带近边界的窗口参数：[near, far]
-TofFallParams W(int near, int far, int confirm = 2, int cool_ms = 2000, bool trig = true) {
+TofFallParams W(int near, int far, int confirm = 2, int cool_ms = 2000, bool trig = true, int gap_ms = 100) {
     TofFallParams p;
     p.near_mm = near;
     p.threshold_mm = far;
     p.confirm_frames = confirm;
     p.cooldown_ms = cool_ms;
     p.trigger = trig;
+    p.gap_merge_ms = gap_ms;
     return p;
 }
 
@@ -71,7 +76,7 @@ TEST(TofFallFilter, SingleBelowFrameIsGlitch) {
     f.OnFrame(100 * kMs, 120, true);                  // 第 1 帧 below：待确认
     EXPECT_EQ(static_cast<int>(State::kConfirming), St(f));
     EXPECT_EQ(1, f.Snapshot().confirm_seen);
-    EXPECT_EQ(100 * kMs + kTofSilenceUs, f.NextDeadlineUs());
+    EXPECT_EQ(100 * kMs + kGapUs, f.NextDeadlineUs());
     EXPECT_EQ(0, f.Snapshot().count);
     EXPECT_EQ(0, (int)r.size());
 
@@ -95,7 +100,7 @@ TEST(TofFallFilter, ConsecutiveBelowFramesCountOnce) {
     EXPECT_EQ(1, f.Snapshot().count);
     EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
     EXPECT_EQ(2, f.Snapshot().in_fall_frames);
-    EXPECT_EQ(5020 * kMs + kTofSilenceUs, f.NextDeadlineUs());
+    EXPECT_EQ(5020 * kMs + kGapUs, f.NextDeadlineUs());
 
     EXPECT_EQ(1, (int)r.size());
     const auto& e = r.At(0);
@@ -123,7 +128,7 @@ TEST(TofFallFilter, ConfirmFramesOneCountsOnFirstFrame) {
     EXPECT_EQ(static_cast<int>(Kind::kFallStart), static_cast<int>(r.At(0).kind));
     EXPECT_EQ(300, r.At(0).first_mm);
 
-    f.OnTick(5000 * kMs + kTofSilenceUs);             // 单帧后静默满 → 结束
+    f.OnTick(5000 * kMs + kGapUs);             // 单帧后静默满 → 结束
     EXPECT_EQ(1, f.Snapshot().count);
     EXPECT_EQ(1, f.Snapshot().passes_ended);
 }
@@ -139,10 +144,10 @@ TEST(TofFallFilter, SustainedBelowCountsOnceAndEndsOnSilence) {
     EXPECT_EQ(6, f.Snapshot().in_fall_frames);
     EXPECT_EQ(1, (int)r.size());
 
-    f.OnTick(5100 * kMs + kTofSilenceUs - 1);         // 早到 1 µs：不动
+    f.OnTick(5100 * kMs + kGapUs - 1);         // 早到 1 µs：不动
     EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
     EXPECT_EQ(1, (int)r.size());
-    f.OnTick(5100 * kMs + kTofSilenceUs);             // 静默满 → 结束
+    f.OnTick(5100 * kMs + kGapUs);             // 静默满 → 结束
     EXPECT_EQ(static_cast<int>(State::kIdle), St(f));
     EXPECT_EQ(-1, f.NextDeadlineUs());
     EXPECT_EQ(1, f.Snapshot().count);
@@ -185,7 +190,7 @@ TEST(TofFallFilter, CooldownSuppressesTriggerButStillCounts) {
 
     f.OnFrame(5000 * kMs, 120, true);
     f.OnFrame(5020 * kMs, 110, true);                 // 下落 A：kFallStart @5020，触发
-    f.OnTick(5100 * kMs);                             // 结束 A（deadline 5080）
+    f.OnTick(5020 * kMs + kGapUs);                     // 结束 A（末帧 + gap）
 
     f.OnFrame(6000 * kMs, 120, true);
     f.OnFrame(6020 * kMs, 110, true);                 // 下落 B：距 A 1000 ms < 2000 → 抑制
@@ -194,7 +199,7 @@ TEST(TofFallFilter, CooldownSuppressesTriggerButStillCounts) {
     EXPECT_EQ(static_cast<int>(Kind::kFallStart), static_cast<int>(r.At(2).kind));
     EXPECT_EQ(static_cast<int>(Kind::kSuppressedCooldown), static_cast<int>(r.At(3).kind));
     EXPECT_EQ(1, f.Snapshot().suppressed);
-    f.OnTick(6100 * kMs);                             // 结束 B
+    f.OnTick(6020 * kMs + kGapUs);                     // 结束 B
 
     f.OnFrame(8000 * kMs, 120, true);
     f.OnFrame(8020 * kMs, 110, true);                 // 下落 C：距 B 2000 ms = 冷却 → 放行
@@ -217,7 +222,7 @@ TEST(TofFallFilter, InitialBelowIsNotCounted) {
     EXPECT_EQ(2, f.Snapshot().in_fall_frames);
     EXPECT_EQ(0, f.Snapshot().count);
     EXPECT_EQ(0, (int)r.size());
-    f.OnTick(1080 * kMs);
+    f.OnTick(1020 * kMs + kGapUs);
     EXPECT_EQ(0, f.Snapshot().passes_ended);
     EXPECT_EQ(static_cast<int>(Kind::kFallEnd), static_cast<int>(r.At(0).kind));
     EXPECT_EQ(0, r.At(0).pass_index);
@@ -240,7 +245,7 @@ TEST(TofFallFilter, BootGuardBlocksTriggerButCounts) {
     EXPECT_EQ(1, f.Snapshot().count);
     EXPECT_FALSE(r.At(0).want_trigger);
     EXPECT_EQ(0, f.Snapshot().suppressed);
-    f.OnTick(1100 * kMs);
+    f.OnTick(1020 * kMs + kGapUs);
 
     f.OnFrame(4000 * kMs, 120, true);
     f.OnFrame(4020 * kMs, 110, true);                 // 距上次 3000 ms ≥ 冷却，且已过守卫
@@ -267,7 +272,7 @@ TEST(TofFallFilter, ParamsCheck) {
     EXPECT_EQ(static_cast<int>(TofParamIssue::kCooldownRange), static_cast<int>(TofParamsCheck(P(250, 2, 10001))));
     EXPECT_EQ(static_cast<int>(TofParamIssue::kThresholdRange),
               static_cast<int>(TofParamsCheck(P(49, 0, -1))));  // 按顺序返回首个问题
-    for (int i = 0; i <= 3; ++i) {
+    for (int i = 0; i <= 4; ++i) {
         const char* t = TofParamIssueText(static_cast<TofParamIssue>(i));
         EXPECT_TRUE(t != nullptr);
         EXPECT_TRUE(std::string(t).size() > 0);
@@ -299,8 +304,8 @@ TEST(TofFallFilter, SetParamsAndResetSemantics) {
     f.Reset();                                        // 清计数，状态与到期不变
     EXPECT_EQ(0, f.Snapshot().count);
     EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
-    EXPECT_EQ(5020 * kMs + kTofSilenceUs, f.NextDeadlineUs());
-    f.OnTick(5080 * kMs);
+    EXPECT_EQ(5020 * kMs + kGapUs, f.NextDeadlineUs());
+    f.OnTick(5020 * kMs + kGapUs);
     EXPECT_EQ(static_cast<int>(State::kIdle), St(f));
 
     f.OnFrame(6000 * kMs, 220, true);                 // 220 ≥ 新阈值 200 → 不算 below
@@ -324,24 +329,24 @@ TEST(TofFallFilter, TimeClamp) {
     EXPECT_EQ(1, f.Snapshot().count);
     EXPECT_EQ(5000 * kMs, r.At(0).now_us);
     EXPECT_EQ(0, r.At(0).duration_us);
-    EXPECT_EQ(5000 * kMs + kTofSilenceUs, f.NextDeadlineUs());
+    EXPECT_EQ(5000 * kMs + kGapUs, f.NextDeadlineUs());
 }
 
-// ---- 11. NextDeadlineUs：Idle=-1；Confirming/InFall = 末帧 + 60 ms；结束后 -1 ----
+// ---- 11. NextDeadlineUs：Idle=-1；Confirming/InFall = 末帧 + gap；结束后 -1 ----
 TEST(TofFallFilter, Deadlines) {
     TofFallFilter f(P(250, 3));
     Recorder r(f);
     f.SyncInitial(0, false);
     EXPECT_EQ(-1, f.NextDeadlineUs());
     f.OnFrame(5000 * kMs, 120, true);
-    EXPECT_EQ(5060 * kMs, f.NextDeadlineUs());
+    EXPECT_EQ(5000 * kMs + kGapUs, f.NextDeadlineUs());
     f.OnFrame(5020 * kMs, 120, true);
-    EXPECT_EQ(5080 * kMs, f.NextDeadlineUs());
+    EXPECT_EQ(5020 * kMs + kGapUs, f.NextDeadlineUs());
     f.OnFrame(5040 * kMs, 120, true);                 // confirm=3 → InFall
     EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
     f.OnFrame(5060 * kMs, 120, true);
-    EXPECT_EQ(5120 * kMs, f.NextDeadlineUs());
-    f.OnTick(5120 * kMs);
+    EXPECT_EQ(5060 * kMs + kGapUs, f.NextDeadlineUs());
+    f.OnTick(5060 * kMs + kGapUs);
     EXPECT_EQ(-1, f.NextDeadlineUs());
 }
 
@@ -357,18 +362,21 @@ TEST(TofFallFilter, TriggerFalseNeverWantsTrigger) {
     EXPECT_EQ(0, f.Snapshot().suppressed);
 }
 
-// ---- 13. 流式模式：InFall 中的有效 above 帧立即结束（不等静默） ----
-TEST(TofFallFilter, ValidAboveFrameEndsFallImmediately) {
+// ---- 13. 窗外有效帧**不再**立即结束（用户规则 2026-12-02：只有 ≥ gap 没看到才结束）----
+//      旧实现"流式模式下有效 above 帧立即结束"与"1 秒内持续探测到视为同一个"矛盾，已删除。
+TEST(TofFallFilter, ValidAboveFrameDoesNotEndFallBeforeGap) {
     TofFallFilter f(P());
     Recorder r(f);
     f.SyncInitial(0, false);
     f.OnFrame(5000 * kMs, 120, true);
     f.OnFrame(5020 * kMs, 110, true);
     f.OnFrame(5040 * kMs, 130, true);
-    f.OnFrame(5060 * kMs, 400, true);                 // 背景 → 立即结束
+    f.OnFrame(5050 * kMs, 400, true);                 // 窗外：只是"这帧没看到"，不结束
+    EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
+    EXPECT_EQ(5040 * kMs + kGapUs, f.NextDeadlineUs()); // 仍以末个窗内帧 5040 为基
+    EXPECT_EQ(1, (int)r.size());
+    f.OnTick(5040 * kMs + kGapUs);                     // 距末个窗内帧满 gap → 结束
     EXPECT_EQ(static_cast<int>(State::kIdle), St(f));
-    EXPECT_EQ(-1, f.NextDeadlineUs());
-    EXPECT_EQ(2, (int)r.size());
     EXPECT_EQ(static_cast<int>(Kind::kFallEnd), static_cast<int>(r.At(1).kind));
     EXPECT_EQ(40 * kMs, r.At(1).duration_us);         // 5040 − 5000
     EXPECT_EQ(3, f.Snapshot().last_frames);
@@ -384,8 +392,8 @@ TEST(TofFallFilter, InvalidFrameInFallIsIgnored) {
     f.OnFrame(5040 * kMs, 0, false);                  // 无效：忽略
     EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
     EXPECT_EQ(2, f.Snapshot().in_fall_frames);
-    EXPECT_EQ(5080 * kMs, f.NextDeadlineUs());        // 仍以 5020 为基
-    f.OnTick(5080 * kMs);
+    EXPECT_EQ(5020 * kMs + kGapUs, f.NextDeadlineUs()); // 仍以 5020 为基
+    f.OnTick(5020 * kMs + kGapUs);
     EXPECT_EQ(static_cast<int>(State::kIdle), St(f));
     EXPECT_EQ(20 * kMs, r.At(1).duration_us);         // 5020 − 5000
     EXPECT_EQ(2, f.Snapshot().last_frames);
@@ -398,9 +406,9 @@ TEST(TofFallFilter, ConfirmingExpiresBySilenceAsGlitch) {
     Recorder r(f);
     f.SyncInitial(0, false);
     f.OnFrame(5000 * kMs, 120, true);
-    f.OnTick(5059 * kMs);
+    f.OnTick(5000 * kMs + kGapUs - 1);
     EXPECT_EQ(static_cast<int>(State::kConfirming), St(f));
-    f.OnTick(5060 * kMs);
+    f.OnTick(5000 * kMs + kGapUs);
     EXPECT_EQ(static_cast<int>(State::kIdle), St(f));
     EXPECT_EQ(1, f.Snapshot().glitches);
     EXPECT_EQ(1, (int)r.Count(Kind::kGlitch));
@@ -427,8 +435,102 @@ TEST(TofFallFilter, WindowOnlyCountsInsideBand) {
     EXPECT_EQ(1, f.Snapshot().count);
     EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
     // 内边界本身也算（200 mm）
-    f.OnTick(5100 * kMs);
+    f.OnTick(5020 * kMs + kGapUs);
     f.OnFrame(5200 * kMs, 200, true);
     f.OnFrame(5220 * kMs, 200, true);
     EXPECT_EQ(2, f.Snapshot().count);
+}
+
+// ============================================================================
+// 用户规则（2026-12-02）：间隔不超过 gap 的探测视为同一个物体，只计一次；
+// 超过 gap 没看到后，首次探测到算新的。出厂 gap = 1000 ms。
+// ============================================================================
+
+// ---- 17. 1 秒内断断续续看到（中间夹着无效帧/窗外帧）→ 同一个物体，只计 1 次 ----
+TEST(TofFallFilter, GapMergeWithinWindowIsOneObject) {
+    TofFallFilter f(W(200, 500, 1, 2000, true, 1000));
+    Recorder r(f);
+    f.SyncInitial(0, false);
+    f.OnFrame(5000 * kMs, 300, true);                 // 首帧即确认
+    f.OnFrame(5200 * kMs, 8191, false);               // 无效（无目标）：只是没看到
+    f.OnFrame(5500 * kMs, 450, true);                 // 300 ms 后又看到 → 同一物体
+    f.OnFrame(5800 * kMs, 600, true);                 // 窗外有效：同样只是没看到
+    f.OnFrame(5900 * kMs, 420, true);
+    EXPECT_EQ(1, f.Snapshot().count);
+    EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
+    EXPECT_EQ(3, f.Snapshot().in_fall_frames);        // 只有窗内帧计入
+    EXPECT_EQ(6900 * kMs, f.NextDeadlineUs());        // 末个窗内帧 5900 + 1000
+    EXPECT_EQ(1, (int)r.Count(Kind::kFallStart));
+    f.OnTick(6900 * kMs);                             // 满足 gap → 结束
+    EXPECT_EQ(1, f.Snapshot().count);
+    EXPECT_EQ(1, f.Snapshot().passes_ended);
+    EXPECT_EQ(900 * kMs, r.At(1).duration_us);        // 5900 − 5000
+}
+
+// ---- 18. 超过 gap 没看到 → 下一次看到算新物体；gap 边界：恰好等于 gap 算结束 ----
+TEST(TofFallFilter, AfterGapNextDetectionIsNewObject) {
+    TofFallFilter f(W(200, 500, 1, 0, true, 1000));   // 冷却 0：只看计数
+    Recorder r(f);
+    f.SyncInitial(0, false);
+    f.OnFrame(5000 * kMs, 300, true);
+    EXPECT_EQ(1, f.Snapshot().count);
+    f.OnTick(5999 * kMs);                             // 差 1 µs 满 gap：仍在上一次里
+    EXPECT_EQ(static_cast<int>(State::kInFall), St(f));
+    f.OnTick(6000 * kMs);                             // 恰好满 gap → 结束
+    EXPECT_EQ(static_cast<int>(State::kIdle), St(f));
+    f.OnFrame(6001 * kMs, 300, true);                 // 新物体
+    EXPECT_EQ(2, f.Snapshot().count);
+    EXPECT_EQ(2, (int)r.Count(Kind::kFallStart));
+    EXPECT_EQ(1, (int)r.Count(Kind::kFallEnd));
+}
+
+// ---- 19. tick 晚到：InFall 中来了窗内帧但距上一帧已 ≥ gap → 先结束上一次，再当新物体 ----
+TEST(TofFallFilter, LateTickSplitsAtGapBoundary) {
+    TofFallFilter f(W(200, 500, 1, 0, true, 1000));
+    Recorder r(f);
+    f.SyncInitial(0, false);
+    f.OnFrame(5000 * kMs, 300, true);
+    f.OnFrame(6500 * kMs, 320, true);                 // 中间没有 tick，但已距 1500 ms ≥ gap
+    EXPECT_EQ(2, f.Snapshot().count);
+    EXPECT_EQ(3, (int)r.size());
+    EXPECT_EQ(static_cast<int>(Kind::kFallStart), static_cast<int>(r.At(0).kind));
+    EXPECT_EQ(static_cast<int>(Kind::kFallEnd), static_cast<int>(r.At(1).kind));
+    EXPECT_EQ(static_cast<int>(Kind::kFallStart), static_cast<int>(r.At(2).kind));
+    EXPECT_EQ(6000 * kMs, r.At(1).now_us);            // 结束时刻 = 上一帧 + gap，不是 6500
+    EXPECT_EQ(1, r.At(1).pass_index);
+    EXPECT_EQ(2, r.At(2).pass_index);
+    // 距上一帧 < gap 的晚到帧仍属同一次（不能一律当新物体）
+    f.OnFrame(7000 * kMs, 330, true);
+    EXPECT_EQ(2, f.Snapshot().count);
+}
+
+// ---- 20. 待确认链的到期也是 gap：链首帧 + gap 仍未凑够 → 毛刺 ----
+TEST(TofFallFilter, ConfirmingDeadlineIsGap) {
+    TofFallFilter f(W(200, 500, 2, 0, true, 1000));
+    Recorder r(f);
+    f.SyncInitial(0, false);
+    f.OnFrame(5000 * kMs, 300, true);                 // seen=1 < 2
+    EXPECT_EQ(6000 * kMs, f.NextDeadlineUs());        // 链首帧 + gap
+    f.OnTick(5999 * kMs);
+    EXPECT_EQ(static_cast<int>(State::kConfirming), St(f));
+    f.OnTick(6000 * kMs);
+    EXPECT_EQ(static_cast<int>(State::kIdle), St(f));
+    EXPECT_EQ(1, f.Snapshot().glitches);
+    EXPECT_EQ(0, f.Snapshot().count);
+}
+
+// ---- 21. gap_merge_ms 范围 100 ~ 10000；出厂 1000 合法 ----
+TEST(TofFallFilter, ParamsCheckGapRange) {
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kGapRange), static_cast<int>(TofParamsCheck(P(250, 2, 2000, true, 99))));
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kGapRange),
+              static_cast<int>(TofParamsCheck(P(250, 2, 2000, true, 10001))));
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kOk), static_cast<int>(TofParamsCheck(P(250, 2, 2000, true, 100))));
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kOk), static_cast<int>(TofParamsCheck(P(250, 2, 2000, true, 10000))));
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kOk), static_cast<int>(TofParamsCheck(P(250, 2, 2000, true, 1000))));
+    // 范围先于关系：gap 越界时即便别的也越界，按顺序返回首个（threshold 在前）
+    EXPECT_EQ(static_cast<int>(TofParamIssue::kThresholdRange),
+              static_cast<int>(TofParamsCheck(P(49, 2, 2000, true, 99))));
+    EXPECT_TRUE(std::string(TofParamIssueText(TofParamIssue::kGapRange)).size() > 0);
+    // 出厂默认对象必须带 gap=1000（防再次漏初始化字段）
+    EXPECT_EQ(1000, TofFallParams{}.gap_merge_ms);
 }

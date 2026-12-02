@@ -22,6 +22,7 @@ static_assert(TofSensor::kDefaults.confirm_frames == TOF_CONFIRM_FRAMES,
 static_assert(TofSensor::kDefaults.cooldown_ms == TOF_COOLDOWN_MS, "TOF 出厂冷却必须等于 TOF_COOLDOWN_MS");
 static_assert(TofSensor::kDefaults.trigger == (TOF_TRIGGER_DEFAULT != 0),
               "TOF 出厂触发开关必须等于 TOF_TRIGGER_DEFAULT");
+static_assert(TofSensor::kDefaults.gap_merge_ms == TOF_GAP_MERGE_MS, "TofSensor::kDefaults.gap_merge_ms 必须等于 TOF_GAP_MERGE_MS（第 6 个字段）");
 
 namespace {
 
@@ -271,8 +272,9 @@ bool TofSensor::Start(const TofFallParams& params) {
             const bool valid0 = d.RangeStatus == 0 && mm0 >= TOF_RANGE_MIN_VALID_MM && mm0 <= TOF_RANGE_MAX_VALID_MM;
             below0 = valid0 && mm0 >= p.near_mm && mm0 <= p.threshold_mm;
             Lock();
-            last_mm_ = d.RangeMilliMeter;
+            last_mm_ = valid0 ? mm0 : 0;   // 对外：无目标 = 0（用户要求）
             last_status_ = d.RangeStatus;
+            last_valid_ = valid0;
             last_sig_ = static_cast<float>(d.SignalRateRtnMegaCps) / 65536.0f;
             last_amb_ = static_cast<float>(d.AmbientRateRtnMegaCps) / 65536.0f;
             last_spads_ = d.EffectiveSpadRtnCount;
@@ -306,11 +308,11 @@ bool TofSensor::Start(const TofFallParams& params) {
     ready_.store(true);
     ESP_LOGI(TAG,
              "TOF 就绪：SDA=G%d SCL=G%d INT=G%d(下降沿)，型号 0x%02X rev %d.%d，SPAD %u%s，预算 %d µs，"
-             "窗口 %d~%d mm，连续 %d 帧，冷却 %d ms，触发=%s；开机基线 %s（%d mm）",
+             "窗口 %d~%d mm，连续 %d 帧，冷却 %d ms，合并窗口 %d ms，触发=%s；开机基线 %s（%d mm）",
              static_cast<int>(TOF_I2C_SDA_GPIO), static_cast<int>(TOF_I2C_SCL_GPIO),
              static_cast<int>(TOF_INT_GPIO), model_id_, rev_major_, rev_minor_, static_cast<unsigned>(spad_count),
              is_aperture ? "(光圈)" : "", TOF_TIMING_BUDGET_US, p.near_mm, p.threshold_mm, p.confirm_frames, p.cooldown_ms,
-             p.trigger ? "开" : "关", below0 ? "已有物体在区内" : "畅通", last_mm_);
+             p.gap_merge_ms, p.trigger ? "开" : "关", below0 ? "已有物体在区内" : "畅通", last_mm_);
     if (below0) ESP_LOGW(TAG, "开机时区内已有物体：等它离开，这一次不计（序号 0）");
     // prime：把基线读之后传感器再次拉低的 INT 清干净（否则 GPIO1 常低、没有下一个下降沿）
     ReadFrame(esp_timer_get_time());
@@ -513,7 +515,9 @@ void TofSensor::ReadFrame(int64_t t_us) {
     const int mm = static_cast<int>(data.RangeMilliMeter);
     const bool valid = data.RangeStatus == 0 && mm >= TOF_RANGE_MIN_VALID_MM && mm <= TOF_RANGE_MAX_VALID_MM;
     if (Lock()) {
-        last_mm_ = mm;
+        // 对外报出：有效 = 实测距离；无效（无目标/超量程，芯片回 0/8190/8191）= 0（用户要求"没探测到就为零"）。
+        // 过滤器仍拿原始 mm + valid 自己判窗，不受影响。
+        last_mm_ = valid ? mm : 0;
         last_status_ = data.RangeStatus;
         last_valid_ = valid;
         last_sig_ = static_cast<float>(data.SignalRateRtnMegaCps) / 65536.0f;
@@ -636,9 +640,8 @@ bool TofSensor::ApplyParams(const TofFallParams& p) {
     }
     Unlock();
     if (ok) {
-        ESP_LOGI(TAG, "TOF 参数：窗口 %d~%d mm，连续 %d 帧，冷却 %d ms，触发=%s", p.near_mm, p.threshold_mm,
-                 p.confirm_frames,
-                 p.cooldown_ms, p.trigger ? "开" : "关");
+        ESP_LOGI(TAG, "TOF 参数：窗口 %d~%d mm，连续 %d 帧，冷却 %d ms，合并窗口 %d ms，触发=%s", p.near_mm,
+                 p.threshold_mm, p.confirm_frames, p.cooldown_ms, p.gap_merge_ms, p.trigger ? "开" : "关");
     } else {
         ESP_LOGW(TAG, "TOF 阈值写入失败（I2C 失败累计 %u），参数未改", tof_i2c::Errors());
     }

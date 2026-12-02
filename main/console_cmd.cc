@@ -964,20 +964,20 @@ static void CmdTofXshut() {
     if (!ack) printf("→ XSHUT 没接到 G18 / 模块供电断 / 模块坏\n");
 }
 
-// tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] —— 现场调参（落 NVS，立即生效）
+// tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] [合并窗口ms] —— 现场调参（落 NVS，立即生效）
 static void CmdTofSet(const char* arg) {
     TofSensor* tof = Application::GetInstance().tof_sensor();
     if (tof == nullptr || !tof->ready()) {
         printf("TOF 未就绪\n");
         return;
     }
-    int near = 0, far = 0, frames = 0, cool = 0, trig = -1;
-    const int n = sscanf(arg, "%d %d %d %d %d", &near, &far, &frames, &cool, &trig);
+    int near = 0, far = 0, frames = 0, cool = 0, trig = -1, gap = -1;
+    const int n = sscanf(arg, "%d %d %d %d %d %d", &near, &far, &frames, &cool, &trig, &gap);
     if (n < 4) {
-        printf("用法: tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发]\n");
-        printf("  当前 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 触发=%d\n", tof->Params().near_mm,
-               tof->Params().threshold_mm, tof->Params().confirm_frames, tof->Params().cooldown_ms,
-               tof->Params().trigger ? 1 : 0);
+        const TofFallParams pu = tof->Params();
+        printf("用法: tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] [合并窗口ms]\n");
+        printf("  当前 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 触发=%d / 合并窗口 %d ms\n", pu.near_mm,
+               pu.threshold_mm, pu.confirm_frames, pu.cooldown_ms, pu.trigger ? 1 : 0, pu.gap_merge_ms);
         return;
     }
     auto& s = Settings::GetInstance();
@@ -987,18 +987,20 @@ static void CmdTofSet(const char* arg) {
     p.confirm_frames = frames;
     p.cooldown_ms = cool;
     if (trig >= 0) p.trigger = trig != 0;
+    if (gap >= 0) p.gap_merge_ms = gap;
     if (!tof->ApplyParams(p)) {
-        printf("参数非法（窗口须 0≤内<外≤2000 mm、帧数 1~10、冷却 0~60000 ms）\n");
+        printf("参数非法（窗口须 0≤内<外≤2000 mm、帧数 1~10、冷却 0~10000 ms、合并窗口 100~10000 ms）\n");
         return;
     }
     s.set_tof_near_mm(p.near_mm);
     s.set_tof_thr_mm(p.threshold_mm);
     s.set_tof_confirm(p.confirm_frames);
     s.set_tof_cool_ms(p.cooldown_ms);
+    s.set_tof_gap_ms(p.gap_merge_ms);
     s.set_tof_trigger(p.trigger ? 1 : 0);
     s.SaveSync();
-    printf("已应用并保存: 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 触发=%s\n", p.near_mm, p.threshold_mm,
-           p.confirm_frames, p.cooldown_ms, p.trigger ? "开" : "关");
+    printf("已应用并保存: 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 合并窗口 %d ms / 触发=%s\n", p.near_mm, p.threshold_mm,
+           p.confirm_frames, p.cooldown_ms, p.gap_merge_ms, p.trigger ? "开" : "关");
 }
 
 // tof —— VL53L0X 落体检测：状态 / tof stream on|off（真机标定）/ tof reset / tof trigger on|off
@@ -1089,13 +1091,13 @@ static void CmdTof(const char* arg) {
            st.stream ? "  【流式模式：每帧打日志，触发关闭】" : "");
     const bool custom = st.params.near_mm != TOF_NEAR_MM || st.params.threshold_mm != TOF_THRESHOLD_MM ||
                         st.params.confirm_frames != TOF_CONFIRM_FRAMES ||
-                        st.params.cooldown_ms != TOF_COOLDOWN_MS;
-    printf("  参数: 窗口 %d~%d mm%s  连续 %d 帧  冷却 %d ms  触发=%s\n", st.params.near_mm,
+                        st.params.cooldown_ms != TOF_COOLDOWN_MS || st.params.gap_merge_ms != TOF_GAP_MERGE_MS;
+    printf("  参数: 窗口 %d~%d mm%s  连续 %d 帧  冷却 %d ms  合并窗口 %d ms  触发=%s\n", st.params.near_mm,
            st.params.threshold_mm, custom ? "（已自定义）" : "", st.params.confirm_frames, st.params.cooldown_ms,
-           st.params.trigger ? "开" : "关");
+           st.params.gap_merge_ms, st.params.trigger ? "开" : "关");
     if (custom) {
-        printf("        出厂 %d~%d mm / %d 帧 / %d ms；网页「红外计数」TOF 卡或 tof set 可改\n", TOF_NEAR_MM,
-               TOF_THRESHOLD_MM, TOF_CONFIRM_FRAMES, TOF_COOLDOWN_MS);
+        printf("        出厂 %d~%d mm / %d 帧 / %d ms / 合并 %d ms；网页「红外测距」页或 tof set 可改\n", TOF_NEAR_MM,
+               TOF_THRESHOLD_MM, TOF_CONFIRM_FRAMES, TOF_COOLDOWN_MS, TOF_GAP_MERGE_MS);
     }
     printf("  状态=%s  计数=%lld  已结束=%lld  待确认帧=%d  本次下落帧=%lld  毛刺=%lld  冷却抑制=%lld  帧总数=%lld  中断=%lld\n",
            TofFallStateName(p.state), (long long)p.count, (long long)p.passes_ended, p.confirm_seen,
@@ -1144,7 +1146,7 @@ static void CmdTofSim(const char* arg) {
     static const Wave waves[] = {
         {"drop", "N 帧窗内（中点附近递减）@20 ms，然后静默 → 一次下落"},
         {"glitch", "1 帧窗内 + 1 帧窗外 → confirm≥2 算毛刺；confirm=1 首帧即计 1 次"},
-        {"double", "两次下落间隔 ≈ 0.3 s（< 冷却）→ 计 2、第二次触发被抑制"},
+        {"double", "两次下落间隔 = 合并窗口 + 100 ms（> 窗口 → 两个物体；< 冷却）→ 计 2、第二次触发被抑制"},
         {"hold", "N+6 帧窗内持续 → 只计 1 次"},
     };
     const Wave* w = nullptr;
@@ -1174,7 +1176,9 @@ static void CmdTofSim(const char* arg) {
     } else if (strcmp(w->name, "double") == 0) {
         expect_count = 2;
     }
-    const int expect_suppressed = (prm.cooldown_ms > 0 && strcmp(w->name, "double") == 0) ? 1 : 0;
+    // double 的第二次 kFallStart 距第一次 ≈ n 帧 + 合并窗口 + 100 ms：只有冷却比这长才会被抑制
+    const int double_span_ms = n * 20 + prm.gap_merge_ms + 100;
+    const int expect_suppressed = (strcmp(w->name, "double") == 0 && prm.cooldown_ms > double_span_ms) ? 1 : 0;
     auto frame = [tof](int mm, bool valid) {
         tof->InjectFrame(mm, valid);
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -1209,7 +1213,8 @@ static void CmdTofSim(const char* arg) {
         silent(20);
     } else if (strcmp(w->name, "double") == 0) {
         fall();
-        silent(150);
+        // 用户规则：间隔 ≤ 合并窗口的探测是同一个物体 → 两次下落必须隔 ≥ 合并窗口才是"两个"
+        silent(prm.gap_merge_ms + 100);
         fall();
         silent(120);
     } else {   // hold

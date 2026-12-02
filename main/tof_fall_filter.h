@@ -13,11 +13,12 @@
 //  （传感器 20 ms 一帧，一帧 below 只说明"这一帧看到物体"，要连续几帧才算数），
 /// 所以不能复用它的 min_block/gap_merge 语义。
 ///
-/// 规则（只有这几条）：
-///   1. **计数时机** = 连续 `confirm_frames` 帧（有效 && mm < 阈值）成立的瞬间（前沿计数）。
-///   2. 待确认链里出现**无效帧或 above 帧** → 链断，记一次 `kGlitch`。
-///   3. 进入下落后：below 帧累计（更新 min/末帧时刻）；**无效帧忽略**（不结束、不计数、不延期）；
-///      **有效 above 帧**（只有流式模式才会出现）→ 立即结束；否则**静默 ≥ kTofSilenceUs**（3 帧）→ 结束。
+/// 规则（只有这几条；2026-12-02 晚用户确认空隙合并语义）：
+///   1. **计数时机** = 连续 `confirm_frames` 帧（有效 && 在窗口 [near, threshold] 内）成立的瞬间（前沿计数）。
+///   2. 待确认链里出现**无效帧或窗外帧** → 链断，记一次 `kGlitch`。（这是**噪声门限**，链断前没有计数）
+///   3. **空隙合并**：一次下落在「距最后一个窗内帧 ≥ `gap_merge_ms`（出厂 1000）」时结束；期间出现的无效帧、
+///      窗外帧都只是"这一帧没看到"，不立即结束。tick 晚到时若窗内帧距上一帧已 ≥ gap → 先在边界处结束上一次，
+///      再把这一帧当新物体。结束后第一个被确认的窗内帧 = 新的一次下落。
 ///   4. `kFallStart` 距上一次 < `cooldown_ms` → 仍计数，但 `want_trigger=false` 并记 `kSuppressedCooldown`。
 ///   5. 开机守卫 kTofBootGuardUs 内的 `kFallStart`：计数，`want_trigger=false`。
 ///   6. 开机时已在区内（SyncInitial(below=true)）→ 序号 0 的下落，**不计数**。
@@ -26,8 +27,8 @@
 /// 时间单位一律微秒（设备上直接用 `esp_timer_get_time()`）。
 enum class TofFallState {
     kIdle = 0,     ///< 畅通，等待落体
-    kConfirming,   ///< 已见 below 帧，尚未凑够 confirm_frames
-    kInFall,       ///< 已确认为一次下落，持续收到 below 帧
+    kConfirming,   ///< 已见窗内帧，尚未凑够 confirm_frames
+    kInFall,       ///< 已确认为一次下落，持续收到窗内帧
 };
 
 struct TofFallParams {
@@ -36,6 +37,7 @@ struct TofFallParams {
     int cooldown_ms = 2000;    ///< [0, 10000]：两次 kFallStart 的最小间隔（期间仍计数但不触发）
     bool trigger = false;      ///< kFallStart 是否携带"触发抽奖"（出厂关）
     int near_mm = 0;           ///< **窗口内边界（近）**：mm ≥ 此值才算在区内（0 = 不设下限）。落在 [near, threshold] 才算命中
+    int gap_merge_ms = 1000;   ///< [100, 10000]：**空隙合并窗口**：距最后一个窗内帧 ≥ 此值才算物体离开（出厂 1000）
 };
 
 // ---- 范围常量（接口/页面/单测共用）----
@@ -47,8 +49,8 @@ constexpr int kTofConfirmMin = 1;
 constexpr int kTofConfirmMax = 10;
 constexpr int kTofCooldownMinMs = 0;
 constexpr int kTofCooldownMaxMs = 10000;
-/// 静默超时：High-speed 20 ms 一帧，3 帧没有 below 帧 → 落体已离开
-constexpr int64_t kTofSilenceUs = 60000;
+constexpr int kTofGapMergeMinMs = 100;
+constexpr int kTofGapMergeMaxMs = 10000;
 /// 开机守卫：期间 kFallStart 不带触发位（避免上电/初始化噪声触发抽奖）
 constexpr int64_t kTofBootGuardUs = 3000000;
 
@@ -58,6 +60,7 @@ enum class TofParamIssue {
     kConfirmRange,     ///< confirm_frames 不在 [kTofConfirmMin, kTofConfirmMax]
     kCooldownRange,    ///< cooldown_ms 不在 [kTofCooldownMinMs, kTofCooldownMaxMs]
     kNearRange,        ///< near_mm 不在 [kTofNearMinMm, kTofNearMaxMm] 或 near >= threshold
+    kGapRange,         ///< gap_merge_ms 不在 [kTofGapMergeMinMs, kTofGapMergeMaxMs]
 };
 /// 按顺序返回**首个**问题
 TofParamIssue TofParamsCheck(const TofFallParams& p);
@@ -133,14 +136,17 @@ public:
     void SetEventCallback(std::function<void(const TofFallEvent&)> cb) { cb_ = std::move(cb); }
 
     const TofFallParams& params() const { return params_; }
+    int64_t gap_merge_us() const { return static_cast<int64_t>(params_.gap_merge_ms) * 1000; }
 
 private:
     int64_t ClampNow(int64_t now_us);
+    int64_t GapUs() const { return gap_merge_us(); }
     bool IsBelow(int mm, bool valid) const {
         return valid && mm >= params_.near_mm && mm <= params_.threshold_mm;
     }
     TofFallEvent MakeEvent(TofFallEvent::Kind k, int64_t now_us) const;
     void Emit(const TofFallEvent& e) { if (cb_) cb_(e); }
+    void StartChain(int64_t now_us, int mm);      ///< Idle / 刚在 gap 边界结束：开一条新的待确认链
     void ConfirmFall(int64_t now_us);          ///< 凑够 confirm_frames → kFallStart（+ 冷却期则再发 kSuppressedCooldown）
     void EndFall(int64_t now_us);              ///< 结束本次下落 → kFallEnd
     void BreakConfirming(int64_t now_us);      ///< 待确认链断 → kGlitch

@@ -1670,6 +1670,7 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(root, "threshold_mm", st.params.threshold_mm);
     cJSON_AddNumberToObject(root, "confirm_frames", st.params.confirm_frames);
     cJSON_AddNumberToObject(root, "cooldown_ms", st.params.cooldown_ms);
+    cJSON_AddNumberToObject(root, "gap_merge_ms", st.params.gap_merge_ms);
     cJSON_AddBoolToObject(root, "trigger", st.params.trigger);
     cJSON_AddBoolToObject(root, "stream", st.stream);
     cJSON* defs = cJSON_AddObjectToObject(root, "defaults");
@@ -1677,6 +1678,7 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(defs, "threshold_mm", TofSensor::kDefaults.threshold_mm);
     cJSON_AddNumberToObject(defs, "confirm_frames", TofSensor::kDefaults.confirm_frames);
     cJSON_AddNumberToObject(defs, "cooldown_ms", TofSensor::kDefaults.cooldown_ms);
+    cJSON_AddNumberToObject(defs, "gap_merge_ms", TofSensor::kDefaults.gap_merge_ms);
     cJSON_AddBoolToObject(defs, "trigger", TofSensor::kDefaults.trigger);
     cJSON* range = cJSON_AddObjectToObject(root, "range");
     cJSON_AddNumberToObject(range, "near_mm_min", kTofNearMinMm);
@@ -1687,6 +1689,8 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(range, "confirm_frames_max", kTofConfirmMax);
     cJSON_AddNumberToObject(range, "cooldown_ms_min", kTofCooldownMinMs);
     cJSON_AddNumberToObject(range, "cooldown_ms_max", kTofCooldownMaxMs);
+    cJSON_AddNumberToObject(range, "gap_merge_ms_min", kTofGapMergeMinMs);
+    cJSON_AddNumberToObject(range, "gap_merge_ms_max", kTofGapMergeMaxMs);
 
     cJSON* s = cJSON_AddObjectToObject(root, "status");
     cJSON_AddStringToObject(s, "state", TofFallStateName(p.state));
@@ -1721,7 +1725,7 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     return SendJson(req, JsonDump(root));
 }
 
-// PUT /api/tof —— {"threshold_mm"?, "confirm_frames"?, "cooldown_ms"?, "trigger"?}（缺省项沿用当前值）
+// PUT /api/tof —— {"near_mm"?, "threshold_mm"?, "confirm_frames"?, "cooldown_ms"?, "gap_merge_ms"?, "trigger"?}（缺省项沿用当前值）
 // 纯函数校验在 HTTP 任务内（失败 400 且不落库）；通过才进主线程写 Settings + SaveSync，再立即生效。
 // ⚠ 多字段可选：每个字段独立检查类型（铁律 24：不用"前一步的 ok"做后一步的门禁）。
 esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
@@ -1733,6 +1737,7 @@ esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
     cJSON* jc = cJSON_GetObjectItem(root, "confirm_frames");
     cJSON* jd = cJSON_GetObjectItem(root, "cooldown_ms");
     cJSON* jg = cJSON_GetObjectItem(root, "trigger");
+    cJSON* jx = cJSON_GetObjectItem(root, "gap_merge_ms");
     auto is_int = [](cJSON* j) {
         return cJSON_IsNumber(j) && j->valuedouble == static_cast<double>(static_cast<int64_t>(j->valuedouble));
     };
@@ -1740,17 +1745,17 @@ esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
         return cJSON_IsBool(j) || (cJSON_IsNumber(j) && (j->valuedouble == 0.0 || j->valuedouble == 1.0));
     };
     if ((jn != nullptr && !is_int(jn)) || (jt != nullptr && !is_int(jt)) || (jc != nullptr && !is_int(jc)) ||
-        (jd != nullptr && !is_int(jd))) {
+        (jd != nullptr && !is_int(jd)) || (jx != nullptr && !is_int(jx))) {
         cJSON_Delete(root);
-        return SendError(req, "near_mm / threshold_mm / confirm_frames / cooldown_ms 必须是整数");
+        return SendError(req, "near_mm / threshold_mm / confirm_frames / cooldown_ms / gap_merge_ms 必须是整数");
     }
     if (jg != nullptr && !is_bool(jg)) {
         cJSON_Delete(root);
         return SendError(req, "trigger 必须是布尔（或 0/1）");
     }
-    if (jn == nullptr && jt == nullptr && jc == nullptr && jd == nullptr && jg == nullptr) {
+    if (jn == nullptr && jt == nullptr && jc == nullptr && jd == nullptr && jg == nullptr && jx == nullptr) {
         cJSON_Delete(root);
-        return SendError(req, "需要 near_mm / threshold_mm / confirm_frames / cooldown_ms / trigger 中的至少一个");
+        return SendError(req, "需要 near_mm / threshold_mm / confirm_frames / cooldown_ms / gap_merge_ms / trigger 中的至少一个");
     }
     // 缺省项沿用当前值：优先驱动里实际生效的，其次 Settings（模块未就绪时）
     const auto& settings = Settings::GetInstance();
@@ -1759,6 +1764,7 @@ esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
     cur.threshold_mm = settings.tof_thr_mm();
     cur.confirm_frames = settings.tof_confirm();
     cur.cooldown_ms = settings.tof_cool_ms();
+    cur.gap_merge_ms = settings.tof_gap_ms();
     cur.trigger = settings.tof_trigger() != 0;
     if (const TofSensor* tof = Application::GetInstance().tof_sensor(); tof != nullptr && tof->ready()) {
         cur = tof->Params();
@@ -1768,6 +1774,7 @@ esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
     if (jt != nullptr) p.threshold_mm = static_cast<int>(jt->valuedouble);
     if (jc != nullptr) p.confirm_frames = static_cast<int>(jc->valuedouble);
     if (jd != nullptr) p.cooldown_ms = static_cast<int>(jd->valuedouble);
+    if (jx != nullptr) p.gap_merge_ms = static_cast<int>(jx->valuedouble);
     if (jg != nullptr) p.trigger = cJSON_IsBool(jg) ? cJSON_IsTrue(jg) : (jg->valuedouble != 0.0);
     cJSON_Delete(root);
     const TofParamIssue issue = TofParamsCheck(p);
@@ -1783,6 +1790,7 @@ esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
         s.set_tof_thr_mm(p.threshold_mm);
         s.set_tof_confirm(p.confirm_frames);
         s.set_tof_cool_ms(p.cooldown_ms);
+        s.set_tof_gap_ms(p.gap_merge_ms);
         s.set_tof_trigger(p.trigger ? 1 : 0);
         ctx->ok = s.SaveSync();
         return "ok";
@@ -1790,8 +1798,8 @@ esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
     if (!ctx->ok) return SendError(req, "写入 NVS 失败：参数未保存", 500);
     bool applied = false;
     if (TofSensor* tof = Application::GetInstance().tof_sensor(); tof != nullptr && tof->ready()) {
-        applied = tof->ApplyParams(p);   // 线程安全：阈值写寄存器 + 过滤器立即生效
-        if (!applied) return SendError(req, "阈值写入传感器失败（I2C）：参数已保存，下次启动生效", 500);
+        applied = tof->ApplyParams(p);   // 线程安全：过滤器参数立即生效
+        if (!applied) return SendError(req, "参数应用到传感器失败：参数已保存，下次启动生效", 500);
     }
     cJSON* out = cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "ok", true);
@@ -1799,6 +1807,7 @@ esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(out, "threshold_mm", p.threshold_mm);
     cJSON_AddNumberToObject(out, "confirm_frames", p.confirm_frames);
     cJSON_AddNumberToObject(out, "cooldown_ms", p.cooldown_ms);
+    cJSON_AddNumberToObject(out, "gap_merge_ms", p.gap_merge_ms);
     cJSON_AddBoolToObject(out, "trigger", p.trigger);
     cJSON_AddBoolToObject(out, "applied", applied);   // false = 模块未就绪，仅保存，下次启动生效
     return SendJson(req, JsonDump(out));

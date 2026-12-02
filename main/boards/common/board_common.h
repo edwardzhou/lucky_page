@@ -79,6 +79,8 @@ inline PrinterPins ResolvePrinterPins(int cfg_tx, int cfg_rx, int cfg_flow) {
 #define TOF_THRESHOLD_MM        500      // 窗口外边界（远）：≤ 此值才算在区内（现场要求 50 cm）
 #define TOF_CONFIRM_FRAMES      2        // 出厂连续确认帧数（真实落体每次只 1~2 帧有效）
 #define TOF_COOLDOWN_MS         2000     // 出厂冷却
+// 空隙合并窗口（用户规则 2026-12-02）：距最后一个窗内帧 ≥ 1 s 才算物体离开；1 s 内断断续续看到 = 同一个物体，只计一次
+#define TOF_GAP_MERGE_MS        1000
 #define TOF_TRIGGER_DEFAULT     0        // 出厂不触发抽奖（误触发 = 翻页 + 出票）
 // 有效量程窗口：VL53L0X 在**无目标/超量程**时返回 0 mm（状态位仍是 0=有效）或 8190/8191。
 // 若不按量程过滤，"0 mm < 窗口" 会被当成"物体一直在区内" → 每 N 帧抖动就确认一次假落体
@@ -108,6 +110,7 @@ static_assert(TOF_THRESHOLD_MM >= 50 && TOF_THRESHOLD_MM <= TOF_RANGE_MAX_VALID_
 static_assert(TOF_NEAR_MM >= 0 && TOF_NEAR_MM < TOF_THRESHOLD_MM, "TOF 窗口内边界须 ≥0 且小于外边界");
 static_assert(TOF_CONFIRM_FRAMES >= 1 && TOF_CONFIRM_FRAMES <= 10, "TOF 出厂确认帧数须在 1～10");
 static_assert(TOF_COOLDOWN_MS >= 0 && TOF_COOLDOWN_MS <= 10000, "TOF 出厂冷却须在 0～10000 ms");
+static_assert(TOF_GAP_MERGE_MS >= 100 && TOF_GAP_MERGE_MS <= 10000, "TOF 出厂合并窗口须在 100～10000 ms");
 static_assert(TOF_I2C_SDA_GPIO != TOF_I2C_SCL_GPIO && TOF_I2C_SDA_GPIO != TOF_INT_GPIO &&
                   TOF_I2C_SCL_GPIO != TOF_INT_GPIO && TOF_INT_GPIO >= 0,
               "TOF 的 SDA/SCL/INT 三脚不能互相同脚；INT 必须配置");

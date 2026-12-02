@@ -10,6 +10,8 @@ TofParamIssue TofParamsCheck(const TofFallParams& p) {
         return TofParamIssue::kConfirmRange;
     if (p.cooldown_ms < kTofCooldownMinMs || p.cooldown_ms > kTofCooldownMaxMs)
         return TofParamIssue::kCooldownRange;
+    if (p.gap_merge_ms < kTofGapMergeMinMs || p.gap_merge_ms > kTofGapMergeMaxMs)
+        return TofParamIssue::kGapRange;
     return TofParamIssue::kOk;
 }
 
@@ -25,6 +27,8 @@ const char* TofParamIssueText(TofParamIssue issue) {
             return "确认帧数须在 1～10";
         case TofParamIssue::kCooldownRange:
             return "冷却时间须在 0～10000 ms";
+        case TofParamIssue::kGapRange:
+            return "合并窗口须在 100～10000 ms";
     }
     return "未知问题";
 }
@@ -67,11 +71,24 @@ void TofFallFilter::SyncInitial(int64_t now_us, bool below) {
     if (below) {
         state_ = TofFallState::kInFall;   // 序号 0：开机前已在区内，结束即回 Idle，不计数
         in_fall_frames_ = 1;
-        deadline_us_ = now + kTofSilenceUs;
+        deadline_us_ = now + GapUs();
     } else {
         state_ = TofFallState::kIdle;
         deadline_us_ = -1;
     }
+}
+
+/// 开一条新的待确认链（Idle 或"上一次刚在 gap 边界结束"都用它）；confirm=1 时首帧即确认
+void TofFallFilter::StartChain(int64_t now, int mm) {
+    state_ = TofFallState::kConfirming;
+    confirm_seen_ = 1;
+    fall_start_us_ = last_frame_us_ = now;
+    first_mm_ = min_mm_ = mm;
+    deadline_us_ = now + GapUs();
+    // confirm_frames == 1（现场推荐值，真实落体常只有 1 帧在窗口内）→ **首帧即确认**。
+    // 旧实现只在 kConfirming 分支检查帧数，等于把 confirm=1 变成了 2：单帧落体永远数不到
+    // （2026-12-02 真机 tofsim drop 首跑 计数 +0，暴露的就是这条路径）。
+    if (confirm_seen_ >= params_.confirm_frames) ConfirmFall(now);
 }
 
 void TofFallFilter::OnFrame(int64_t now_us, int mm, bool valid) {
@@ -84,17 +101,7 @@ void TofFallFilter::OnFrame(int64_t now_us, int mm, bool valid) {
 
     switch (state_) {
         case TofFallState::kIdle:
-            if (below) {
-                state_ = TofFallState::kConfirming;
-                confirm_seen_ = 1;
-                fall_start_us_ = last_frame_us_ = now;
-                first_mm_ = min_mm_ = mm;
-                deadline_us_ = now + kTofSilenceUs;
-                // confirm_frames == 1（现场推荐值，真实落体常只有 1 帧在窗口内）→ **首帧即确认**。
-                // 旧实现只在 kConfirming 分支检查帧数，等于把 confirm=1 变成了 2：单帧落体永远数不到
-                // （2026-12-02 真机 tofsim drop 首跑 计数 +0，暴露的就是这条路径）。
-                if (confirm_seen_ >= params_.confirm_frames) ConfirmFall(now);
-            }
+            if (below) StartChain(now, mm);
             break;
 
         case TofFallState::kConfirming:
@@ -102,23 +109,29 @@ void TofFallFilter::OnFrame(int64_t now_us, int mm, bool valid) {
                 ++confirm_seen_;
                 last_frame_us_ = now;
                 if (mm < min_mm_) min_mm_ = mm;
-                deadline_us_ = now + kTofSilenceUs;
+                deadline_us_ = now + GapUs();
                 if (confirm_seen_ >= params_.confirm_frames) ConfirmFall(now);
             } else {
-                BreakConfirming(now);   // 规则 2：无效帧或 above 帧都算链断
+                BreakConfirming(now);   // 噪声门限：无效帧或窗外帧都算链断（链断前没有计数，不会重复计）
             }
             break;
 
         case TofFallState::kInFall:
             if (below) {
+                if (now - last_frame_us_ >= GapUs()) {
+                    // tick 晚到也要对：距上一个窗内帧已 ≥ gap → 上一次在边界处结束，这一帧是新物体
+                    // （与 IrPassCounter 的 Clearing 处理同款）
+                    EndFall(last_frame_us_ + GapUs());
+                    StartChain(now, mm);
+                    break;
+                }
                 ++in_fall_frames_;
                 last_frame_us_ = now;
                 if (mm < min_mm_) min_mm_ = mm;
-                deadline_us_ = now + kTofSilenceUs;
-            } else if (valid) {
-                EndFall(now);           // 规则 3：有效 above 帧（流式模式）→ 立即结束
+                deadline_us_ = now + GapUs();
             }
-            // 无效帧：忽略（不结束、不计数、不延期），交给静默超时
+            // 无效帧 / 窗外帧：只是"这一帧没看到"，不结束、不计数、不延期 ——
+            //   用户规则（2026-12-02）：只有 ≥ gap 持续没看到才算物体离开
             break;
     }
 }
