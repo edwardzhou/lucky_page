@@ -3,6 +3,8 @@
 
 #include <atomic>
 
+#include "esp_log.h"
+
 namespace tof_i2c {
 
 namespace {
@@ -73,6 +75,13 @@ esp_err_t Open(int sda_gpio, int scl_gpio, uint32_t hz, uint8_t addr7,
     if (e != ESP_OK) return e;
     i2c_master_dev_handle_t dev = nullptr;
     e = Probe(addr7);
+    if (e != ESP_OK && s_bus != nullptr) {
+        // 探测失败先做一次总线复位再探：从机若把 SDA 拉死（2026-12-03 真机自愈失败的场景），
+        // 新建总线本身救不回来，i2c_master_bus_reset 会打一串时钟脉冲把它释放。
+        const esp_err_t r = i2c_master_bus_reset(s_bus);
+        ESP_LOGW("TofI2C", "探测 0x%02X 失败 %s → 总线复位 %s后重探", addr7, esp_err_to_name(e), esp_err_to_name(r));
+        e = Probe(addr7);
+    }
     if (e == ESP_OK) e = AddDevice(addr7, hz, &dev);
     if (e != ESP_OK) {
         if (dev != nullptr) RemoveDevice(dev);

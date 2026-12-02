@@ -1125,8 +1125,9 @@ static void CmdTof(const char* arg) {
     printf("  I2C 失败累计=%lld  队列溢出=%lld  任务栈余量=%u B%s\n", (long long)st.i2c_errors,
            (long long)st.queue_overflow, st.stack_high_water, st.queue_overflow ? "（>0：任务被卡）" : "");
     if (st.last_frame_age_ms >= 0) {
-        printf("  最近帧年龄=%lld ms%s  停滞自愈=%u 次\n", (long long)st.last_frame_age_ms,
-               st.last_frame_age_ms > (kTofStallUs / 1000) ? "（⚠ 已停滞）" : "", (unsigned)st.stalls);
+        printf("  最近帧年龄=%lld ms%s  停滞自愈=%u 次  自愈失败=%u 次\n", (long long)st.last_frame_age_ms,
+               st.last_frame_age_ms > (kTofStallUs / 1000) ? "（⚠ 已停滞）" : "", (unsigned)st.stalls,
+               (unsigned)st.recover_fails);
     } else {
         printf("  最近帧年龄=未读  停滞自愈=%u 次\n", (unsigned)st.stalls);
     }

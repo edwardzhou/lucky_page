@@ -474,8 +474,9 @@ void TofSensor::OnStall(int64_t age_ms) {
     RequestRecoverTask();
 }
 
-// 创建 3 s 后的恢复任务（Teardown + Start；Start 会先拉 XSHUT 硬复位）。并发请求只保留一个。
-void TofSensor::RequestRecoverTask() {
+// 创建一次恢复任务（Teardown + Start；Start 会先拉 XSHUT 硬复位）。并发请求只保留一个。
+void TofSensor::RequestRecoverTask(uint32_t delay_ms) {
+    recover_delay_ms_.store(delay_ms);
     if (recover_requested_.exchange(true)) return;
     if (xTaskCreate(&TofSensor::RecoverEntry, "tof_recover", 4608, this, kTaskPrio, nullptr) != pdPASS) {
         recover_requested_.store(false);
@@ -483,9 +484,9 @@ void TofSensor::RequestRecoverTask() {
         return;
     }
     if (TOF_XSHUT_GPIO >= 0) {
-        ESP_LOGW(TAG, "TOF 3 s 后自动硬复位重试（XSHUT=G%d）", static_cast<int>(TOF_XSHUT_GPIO));
+        ESP_LOGW(TAG, "TOF %u ms 后自动硬复位重试（XSHUT=G%d）", delay_ms, static_cast<int>(TOF_XSHUT_GPIO));
     } else {
-        ESP_LOGW(TAG, "TOF 3 s 后软件重新初始化（本板无 XSHUT，卡死的传感器可能仍需断电）");
+        ESP_LOGW(TAG, "TOF %u ms 后软件重新初始化（本板无 XSHUT，卡死的传感器可能仍需断电）", delay_ms);
     }
 }
 
@@ -622,15 +623,24 @@ void TofSensor::Degrade(const char* why) {
 
 void TofSensor::RecoverEntry(void* arg) {
     auto* self = static_cast<TofSensor*>(arg);
-    vTaskDelay(pdMS_TO_TICKS(3000));
+    vTaskDelay(pdMS_TO_TICKS(self->recover_delay_ms_.load() ? self->recover_delay_ms_.load() : 3000));
     ESP_LOGW(TAG, "TOF 自愈：拉 XSHUT 硬复位 + 重新初始化…");
     self->Teardown();          // 删旧任务/队列/锁、关总线（此时旧任务已阻塞在空队列上）
-    self->degraded_.store(false);
     self->recover_requested_.store(false);
     if (self->Start(self->params_)) {
+        self->degraded_.store(false);
+        self->recover_fails_.store(0);
         ESP_LOGI(TAG, "TOF 自愈成功：已恢复测距（计数保留）");
     } else {
-        ESP_LOGW(TAG, "TOF 自愈失败（保持降级；可重启或检查接线/供电）");
+        // ⚠ 自愈失败必须**标降级 + 退避重试**（2026-12-03 真机：旧实现失败后既不标降级也不再试，
+        //   TOF 从此永久停在"未就绪"直到重启；页面显示含糊、也没有任何日志提示）。
+        //   退避：3 s、3 s、10 s、30 s、之后 60 s 封顶；成功一次即归零。
+        self->degraded_.store(true);
+        const uint32_t n = self->recover_fails_.fetch_add(1) + 1;
+        static constexpr uint32_t kBackoff[] = {3000, 3000, 10000, 30000, 60000};
+        const uint32_t delay = kBackoff[(n - 1) < 5 ? (n - 1) : 4];
+        ESP_LOGW(TAG, "TOF 自愈失败（第 %u 次）：%u ms 后再试（抽奖/打印/网络不受影响；可查接线/供电）", n, delay);
+        self->RequestRecoverTask(delay);
     }
     vTaskDelete(nullptr);
 }
@@ -682,6 +692,7 @@ TofSensor::TofStatus TofSensor::Status() const {
     s.i2c_errors = tof_i2c::Errors();
     s.queue_overflow = overflow_.load();
     s.stalls = stalls_.load();
+    s.recover_fails = recover_fails_.load();
     {
         const int64_t lf = last_frame_us_.load();
         s.last_frame_age_ms = (lf > 0) ? (esp_timer_get_time() - lf) / 1000 : -1;

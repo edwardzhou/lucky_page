@@ -55,6 +55,7 @@ public:
         int64_t queue_overflow = 0;  ///< 队列满而丢弃的事件数
         int64_t last_frame_age_ms = -1;  ///< 距最近一帧的毫秒数（-1 = 还没有帧）—— 停滞诊断
         uint32_t stalls = 0;         ///< 判为「静默停滞」并触发自愈的次数（运行期累计）
+        uint32_t recover_fails = 0;  ///< 连续自愈失败次数（>0 = 正在退避重试；成功归零）
         bool stream = false;         ///< 流式模式
         bool injecting = false;      ///< tofsim 自检中（真实中断已暂停）
         int int_level = -1;          ///< INT 脚当前电平（最近一次中断时的采样）
@@ -130,7 +131,7 @@ private:
     static void WatchEntry(void* arg);           ///< 无帧监督任务（与 TOF 任务分离：任务本身卡住也能兜底）
     void WatchLoop();
     void OnStall(int64_t age_ms);                ///< 判为静默停滞：标记降级 + 请求恢复（**不取锁**）
-    void RequestRecoverTask();                   ///< 创建 3 s 后的恢复任务（Teardown + Start）
+    void RequestRecoverTask(uint32_t delay_ms = 3000);   ///< 创建恢复任务（Teardown + Start）；失败按退避再排
     void ReadFrame(int64_t t_us);                 ///< I2C 读结果 + 清中断 + 喂过滤器
     void FeedFrame(int64_t t_us, int mm, bool valid);  ///< 喂过滤器 + 记录（持锁）
     void Tick();
@@ -180,6 +181,8 @@ private:
     std::atomic<int64_t> read_gate_us_{0};       ///< 早于此时刻的 ISR 沿忽略（= 上次读开始 + kTofMinReadGapUs）
     std::atomic<int64_t> ready_since_us_{0};  ///< 本次就绪时刻（µs）：停滞判定的守卫起点
     std::atomic<bool> recover_requested_{false};   ///< 降级自愈任务已在跑（避免重复创建）
+    std::atomic<uint32_t> recover_delay_ms_{3000};  ///< 本次恢复任务的延迟（自愈失败按退避加大）
+    std::atomic<uint32_t> recover_fails_{0};        ///< 连续自愈失败次数（成功归零；进 Status 供排障）
     // 以下只在持锁时读写
     TofFallParams params_{kDefaults};
     int last_mm_ = 0;

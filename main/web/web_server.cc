@@ -1713,6 +1713,7 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     cJSON_AddBoolToObject(s, "last_below", p.last_below);
     cJSON_AddNumberToObject(s, "last_frame_age_ms", (double)st.last_frame_age_ms);
     cJSON_AddNumberToObject(s, "stalls", (double)st.stalls);
+    cJSON_AddNumberToObject(s, "recover_fails", (double)st.recover_fails);
     cJSON_AddNumberToObject(s, "last_sig_mcps", st.last_sig_mcps);
     cJSON_AddNumberToObject(s, "last_amb_mcps", st.last_amb_mcps);
     cJSON_AddNumberToObject(s, "last_spads", st.last_spads);
