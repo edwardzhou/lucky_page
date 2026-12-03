@@ -11,11 +11,21 @@
 // ⚠️ 19/20 是 USB D−/D+ 系统脚（不是 strapping）；strapping 脚为 0/3/45/46。
 // ============================================================================
 
-// ===== DMX512 翻页机输出（UART1 + TTL485） =====
+// ===== DMX512 翻页机输出（UART1 + TTL485）=====
+// 2026-12-03 用户要求取消 DMX：开关 CONFIG_LUCKY_DMX_ENABLE（默认 n）。关闭 = 三脚置 -1：
+// 不装 UART1 驱动、DE 不拉高、Dmx512Service 不启动（Application::InitMotion）；代码保留在 dmx512/。
+// 本板红外避障仍在 G18（2026-11-28 起与 DMX RX 共脚；DMX 关闭后 G17/G4 空闲）。
+#if CONFIG_LUCKY_DMX_ENABLE
 #define DMX512_UART_NUM      UART_NUM_1
 #define DMX512_TX_PIN        GPIO_NUM_17
 #define DMX512_RX_PIN        GPIO_NUM_18
 #define DMX512_DE_PIN        GPIO_NUM_4   // TTL485 DE/RE 方向控制
+#else
+#define DMX512_UART_NUM      UART_NUM_1
+#define DMX512_TX_PIN        (-1)
+#define DMX512_RX_PIN        (-1)
+#define DMX512_DE_PIN        (-1)
+#endif
 
 // ===== TTL 热敏打印机（UART2） =====
 // 接线（用户实测提供，2026-09-29 变更）：

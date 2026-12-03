@@ -1,6 +1,8 @@
 # S3-ETH 板型变体的 sdkconfig 默认值（scripts/build s3-eth 用；生成独立的 sdkconfig.eth）
 # 叠加在 sdkconfig.defaults 之上：Flash/PSRAM/分区/WiFi 等全部沿用，只切换板型。
 CONFIG_BOARD_TYPE_ETH=y
+# 本板 DMX512 关闭：G17/G18/G16 释放，G18 = 红外避障（评审 2026-12-03-dmx-disable）
+CONFIG_LUCKY_DMX_ENABLE=n
 
 # esp_eth：启用 SPI 以太网公共层（W5500 驱动来自组件管理器 espressif/w5500，依赖它）
 CONFIG_ETH_ENABLED=y

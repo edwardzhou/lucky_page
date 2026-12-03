@@ -107,6 +107,8 @@ CONFIG_FATFS_VOLUME_COUNT=2
 
 # --- 出厂必须关闭：跳过归零仅调试用（设计 R10 / D11） ---
 CONFIG_LUCKY_SKIP_HOMING_ON_BOOT=n
+# DMX512 翻页输出默认关闭（2026-12-03 用户要求；引脚让给红外避障）。重新启用改 =y 后重新构建
+CONFIG_LUCKY_DMX_ENABLE=n
 
 # 本板唯一引出串口是 USB-Serial-JTAG（usbmodem）；主控制台切过去
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

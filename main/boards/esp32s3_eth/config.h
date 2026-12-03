@@ -37,12 +37,23 @@
 #define SD_PIN_SCK           GPIO_NUM_7
 
 // ===== DMX512 翻页机输出（UART1 + TTL485；与 esp32-dmx-relay 的 S3-ETH 接线一致）=====
+// 2026-12-03 用户要求取消 DMX：开关 CONFIG_LUCKY_DMX_ENABLE（默认 n）。关闭 = 三脚置 -1：
+// 不装 UART1 驱动、DE 不拉高、Dmx512Service 不启动（Application::InitMotion）；代码保留在 dmx512/。
+// 开启时引脚为 TX=G17 / RX=G18 / DE=G16。
+// ⚠ 关闭后 G18 已给红外避障 —— 重新开启 DMX 前必须先把 IR_OBSTACLE_GPIO 挪走（下方去重断言会拦）。
+// 历史：2026-12-02 实测 G18 **不是自由脚**——它是板上 485 收发器的 RO 输出（推挽驱动，固件驱高后回读仍为 0，
+// 且 gpio 报 conflict）。DMX 关闭、485 模块拔掉后该脚才可用作红外避障。
+#if CONFIG_LUCKY_DMX_ENABLE
 #define DMX512_UART_NUM      UART_NUM_1
 #define DMX512_TX_PIN        GPIO_NUM_17
-// 2026-12-02：G18 实测**不是自由脚**——它是 485 收发器的 RO 输出（推挽驱动，固件驱高后回读仍为 0，
-// 且 gpio 报 conflict）。因此不能拿来做 TOF XSHUT；恢复 DMX512_RX_PIN 占位（DMX 纯发送、RX 从未分配）
-#define DMX512_RX_PIN        GPIO_NUM_18
+#define DMX512_RX_PIN        GPIO_NUM_18   // DMX 纯发送、RX 从未分配（uart_set_pin 传 UART_PIN_NO_CHANGE）
 #define DMX512_DE_PIN        GPIO_NUM_16   // TTL485 DE/RE 方向控制（G4 被板载 TF 占）
+#else
+#define DMX512_UART_NUM      UART_NUM_1
+#define DMX512_TX_PIN        (-1)
+#define DMX512_RX_PIN        (-1)
+#define DMX512_DE_PIN        (-1)
+#endif
 
 // ===== TTL 热敏打印机（UART2）=====
 // G9/G10/G11 是 lucky 板的打印机脚，但本板 G9~G14 全被 W5500 占 → 排针左侧安全脚
@@ -64,9 +75,11 @@
 #define IR_RECEIVER_GPIO     (-1)
 
 // ===== 红外避障模块（物体经过计数，2026-11-28）=====
-// lucky 板用的是 G2，但本板 G2 是打印机 RX → 取排针空闲脚 G48（**未真机验证**，接线前请核对）。
-// 极性/最短遮挡/合并窗口见 board_common.h。
-#define IR_OBSTACLE_GPIO     GPIO_NUM_48
+// 2026-12-03 用户要求取消 DMX、引脚让给红外避障：改接 **G18**（原 DMX RX 占位；用户选定，不用重新接线）。
+// 此前 G18 被板上 485 的 RO 推挽驱动 → 前提是 **485 模块已拔掉**（或其 DE/RE 外部上拉为发送态），
+// 否则 RO 与模块 OUT 对冲：现象是 `ir` 恒「畅通」或恒「遮挡」、不计数。
+// 极性/最短遮挡/合并窗口见 board_common.h。历史：初值 G48（未真机验证）。
+#define IR_OBSTACLE_GPIO     GPIO_NUM_18
 
 // ===== 恢复默认配置按钮（G5 被板载 TF 占）=====
 #define RESET_BUTTON_GPIO      GPIO_NUM_40
@@ -130,10 +143,10 @@ static_assert(S3ETH_FUNC_PIN_OK(IR_OBSTACLE_GPIO), "红外避障脚不能占用�
 static_assert(TOF_PINS_OK(TOF_I2C_SDA_GPIO), "TOF SDA 与本板外设/禁用脚冲突（G33～37 是 Octal PSRAM）");
 static_assert(TOF_PINS_OK(TOF_I2C_SCL_GPIO), "TOF SCL 与本板外设/禁用脚冲突（G33～37 是 Octal PSRAM）");
 static_assert(TOF_PINS_OK(TOF_INT_GPIO), "TOF INT 与本板外设/禁用脚冲突（G33～37 是 Octal PSRAM）");
-// XSHUT 目前未接（-1）。若将来接上，必须是可用脚且与 SDA/SCL/INT 不同 —— 实测 G18 已被 485 RO 占用，不可用
+// XSHUT 目前未接（-1）。若将来接上，必须是可用脚且与 SDA/SCL/INT 不同 —— G18 是红外避障脚，不可用
 static_assert(TOF_XSHUT_GPIO < 0 || (S3ETH_FUNC_PIN_OK(TOF_XSHUT_GPIO) && TOF_XSHUT_GPIO != TOF_I2C_SDA_GPIO &&
                                      TOF_XSHUT_GPIO != TOF_I2C_SCL_GPIO && TOF_XSHUT_GPIO != TOF_INT_GPIO),
-              "TOF XSHUT 若接了必须是本板可用脚且与 SDA/SCL/INT 不同（G18 是 485 RO，不可用）");
+              "TOF XSHUT 若接了必须是本板可用脚且与 SDA/SCL/INT 不同（G18 是红外避障脚，不可用）");
 static_assert(S3ETH_FUNC_PIN_OK(SPEAKER_I2S_BCLK_PIN) && S3ETH_FUNC_PIN_OK(SPEAKER_I2S_LRCK_PIN) &&
                   S3ETH_FUNC_PIN_OK(SPEAKER_I2S_DOUT_PIN),
               "喇叭三个 I2S 脚不能占用板载资源/系统脚");
@@ -177,8 +190,28 @@ static_assert(S3EthPinsDistinct(), "S3-ETH 功能脚有重复（排针只有 13 
      (p) != IR_OBSTACLE_GPIO && \
      (p) != SPEAKER_I2S_BCLK_PIN && (p) != SPEAKER_I2S_LRCK_PIN && (p) != SPEAKER_I2S_DOUT_PIN && \
      (p) != TOF_I2C_SDA_GPIO && (p) != TOF_I2C_SCL_GPIO && (p) != TOF_INT_GPIO)
-// pscan 候选：G1/G2 已从打印机释放（G2 给了 TOF XSHUT）、G18 是 DMX RX 占位（485 RO，只读扫描无副作用）
-constexpr int kBoardScanCandidates[] = {1, 18};
+// pscan 候选：G1/G2 已从打印机释放（G2 给了 TOF XSHUT）
+// 2026-12-03：G18 改为红外避障脚，从候选移除（pscan 会对候选脚 gpio_reset_pin → 把红外中断打掉）；
+//   DMX 关闭后释放的 G16/G17 列入候选（空闲、不在任何功能脚上）
+constexpr int kBoardScanCandidates[] = {1, 16, 17};
+
+// pscan 候选护栏（2026-12-03 评审 dmx-disable）：pscan 会对候选脚做 gpio_reset_pin，
+// 任何功能脚（按钮/恢复/红外避障/喇叭/TOF/启用中的 DMX）都不能出现在候选表里。
+constexpr bool S3EthScanCandidateOk(int p) {
+    return S3ETH_FUNC_PIN_OK(p) && p != BUTTON_MODULE_GPIO && p != RESET_BUTTON_GPIO &&
+           p != IR_OBSTACLE_GPIO && p != SPEAKER_I2S_BCLK_PIN && p != SPEAKER_I2S_LRCK_PIN &&
+           p != SPEAKER_I2S_DOUT_PIN && p != TOF_I2C_SDA_GPIO && p != TOF_I2C_SCL_GPIO &&
+           p != TOF_INT_GPIO && p != TOF_XSHUT_GPIO && p != DMX512_TX_PIN && p != DMX512_RX_PIN &&
+           p != DMX512_DE_PIN;
+}
+constexpr bool S3EthScanCandidatesAllOk() {
+    for (size_t i = 0; i < sizeof(kBoardScanCandidates) / sizeof(kBoardScanCandidates[0]); ++i) {
+        if (!S3EthScanCandidateOk(kBoardScanCandidates[i])) return false;
+    }
+    return true;
+}
+static_assert(S3EthScanCandidatesAllOk(),
+              "pscan 候选脚不能落在功能脚上（gpio_reset_pin 会打断该外设；检查 kBoardScanCandidates）");
 
 // 与板型无关的外设参数 + 打印机引脚解析器（必须在引脚宏与 BOARD_PRINTER_PIN_OK 定义之后）
 #include "boards/common/board_common.h"

@@ -16,6 +16,16 @@ menu "lucky-page"
                 它使用独立的 sdkconfig.eth，不影响默认板型的 sdkconfig。
     endchoice
 
+    config LUCKY_DMX_ENABLE
+        bool "启用 DMX512 翻页输出（UART1 + TTL485）"
+        default n
+        help
+            打开后按 boards/<板>/config.h 的 DMX512_TX/RX/DE 引脚初始化 UART1 并启动 Dmx512Service；
+            关闭（默认）时三脚置 -1：不装 UART1 驱动、DE 不拉高，引脚可让给其它外设
+            （S3-ETH 的 G18 现为红外避障）。dmx512/ 目录代码保留，MotionEngine 照常运行（抽奖不受影响）。
+            ⚠ 关闭时若桌上仍插着 485 模块，其 RO 会变成推挽输出 —— 与接在同一脚上的红外模块 OUT 对冲，
+            必须拔掉 485 模块。
+
     config LUCKY_SKIP_HOMING_ON_BOOT
         bool "跳过开机归零（仅调试）"
         default n

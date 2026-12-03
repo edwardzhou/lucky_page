@@ -12,13 +12,24 @@ UartDmxOutput::UartDmxOutput() {
     memset(uarts_, 0, sizeof(uarts_));
 
     // lucky-page：单路 UART1 + TTL485（多路/P4 分支已剥离）
+    // 引脚显式转 gpio_num_t：DMX 关闭（CONFIG_LUCKY_DMX_ENABLE=n）时板级宏为 -1，直接用整数初始化列表会编译失败
     uart_count_ = 1;
-    uarts_[0] = {DMX512_UART_NUM, DMX512_TX_PIN, DMX512_DE_PIN};
+    uarts_[0] = {DMX512_UART_NUM, (gpio_num_t)DMX512_TX_PIN,
+#if !defined(CONFIG_IDF_TARGET_ESP32P4)
+                 (gpio_num_t)DMX512_DE_PIN
+#endif
+    };
 }
 
 bool UartDmxOutput::Initialize(int uart_count) {
     if (initialized_) {
         return true;
+    }
+
+    // DMX 已关闭（板级 TX=-1）：本对象不会被创建（Application::InitMotion 跳过），这里只做兜底
+    if ((int)DMX512_TX_PIN < 0) {
+        ESP_LOGW(TAG, "DMX512 已关闭（CONFIG_LUCKY_DMX_ENABLE=n），不初始化 UART");
+        return false;
     }
 
     if (uart_count > kMaxUartCount) {

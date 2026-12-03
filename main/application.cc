@@ -128,8 +128,19 @@ void Application::InitMotion() {
         });
     });
 
+    // DMX 关闭（CONFIG_LUCKY_DMX_ENABLE=n → DMX512_TX_PIN=-1，2026-12-03 用户要求）：不创建 Dmx512Service，
+    // UART1 不装驱动、DE 不拉高。MotionEngine 照常运行（归零/减速回调仍由它推进），抽奖不受影响。
+    if ((int)DMX512_TX_PIN < 0) {
+        ESP_LOGW(TAG, "[4/7] MotionEngine 就绪；DMX512 已关闭（CONFIG_LUCKY_DMX_ENABLE=n）→ 翻页执行器无输出，"
+                      "标定点动不会有动作（要恢复：menuconfig 打开后重新构建）");
+        return;
+    }
     dmx_service_ = std::make_unique<Dmx512Service>(engine_.get());
-    dmx_service_->Initialize();
+    if (!dmx_service_->Initialize()) {
+        // 只降级：DMX 起不来不影响抽奖流程（开奖/打印/音效照常）
+        ESP_LOGE(TAG, "[4/7] DMX512 初始化失败（继续运行，翻页执行器无输出）");
+        return;
+    }
     ESP_LOGI(TAG, "[4/7] MotionEngine + DMX512 就绪");
 }
 
