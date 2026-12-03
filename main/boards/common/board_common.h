@@ -73,7 +73,10 @@ inline PrinterPins ResolvePrinterPins(int cfg_tx, int cfg_rx, int cfg_flow) {
 // 每帧 ~16 字节 ≈ 2.8 ms，50 Hz 也只占 14% 总线时间。
 #define TOF_I2C_HZ              50000
 #define TOF_I2C_ADDR            0x29     // 出厂默认地址；不做多传感器改址
-#define TOF_TIMING_BUDGET_US    20000    // High-speed profile；也是 API 硬下限（vl53l0x_api_core.cpp cMinTimingBudget）
+// 时序预算：用户 2026-12-03 定 33 ms（手册《VL53L0X.pdf》§2.6.2 的默认值：init/ranging/housekeeping 共 33 ms，
+// 其中实际测量 23 ms；手册 §2.7：预算越长精度越高、测距越远）。API 硬下限 20 ms、上限 5 s。
+// 代价：每帧 33 ms → 约 30 fps（此前 20 ms 约 43 fps），快速落体穿窗的帧数会略少（confirm_frames=1 已最敏感）。
+#define TOF_TIMING_BUDGET_US    33000
 #define TOF_MODEL_ID            0xEE     // 寄存器 0xC0 期望值
 // 出厂窗口 10~20 cm（用户 2026-12-03 定；此前试过 20~50 cm 与 5~10 cm）
 #define TOF_NEAR_MM             100      // 窗口内边界（近）：≥ 此值才算在区内
