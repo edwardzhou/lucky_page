@@ -1089,7 +1089,7 @@ static void CmdTofSet(const char* arg) {
     s.set_tof_trigger(p.trigger ? 1 : 0);
     s.SaveSync();
     printf("已保存%s: 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 合并窗口 %d ms / 回波门限 %d.%02d Mcps / 触发=%s\n",
-           ready ? "并生效" : "（传感器未就绪，就绪后自动生效）", p.near_mm, p.threshold_mm, p.confirm_frames,
+           ready ? "并生效" : "（传感器未就绪，已落 NVS，重启后生效）", p.near_mm, p.threshold_mm, p.confirm_frames,
            p.cooldown_ms, p.gap_merge_ms, p.min_sig_x100 / 100, p.min_sig_x100 % 100, p.trigger ? "开" : "关");
 }
 
