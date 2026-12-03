@@ -812,8 +812,8 @@ static bool BitBangProbe(int sda, int scl, uint8_t addr7) {
 // 一次区分「没供电 / SDA-SCL 接反 / 模块地址不是 0x29」。类比 pscan，但走 I2C。
 static void CmdTofScan() {
     if (tof_i2c::Ready()) {
-        TofSensor* t = Application::GetInstance().tof_sensor();
-        printf("I2C 总线已被 TOF 驱动占用（%s），先重启再 scan\n", t && t->ready() ? "已就绪" : "启动中");
+        // 2026-12-03 起驱动常开总线（原地恢复复用同一条总线），scan 需要独占引脚（会重新配置成 GPIO）
+        printf("I2C 总线由 TOF 驱动持有（驱动常开总线）→ 用 `tof diag`（会暂停驱动）；要测总线上还有哪些地址请重启后立刻 scan\n");
         return;
     }
     // 先测线路电平（ppins 式）：模块在且有 10k 上拉时「悬空」应读到高；线没接实则悬空为低/飘
@@ -1001,7 +1001,7 @@ static void CmdTofXshut() {
         return;
     }
     if (tof_i2c::Ready()) {
-        printf("I2C 总线被 TOF 驱动占用，先重启再试\n");
+        printf("I2C 总线由 TOF 驱动持有 → 用 `tof diag`（它的 ④ 步会用 XSHUT 复位并探 0x29，效果与 xchk 相同）\n");
         return;
     }
     gpio_config_t io = {};
@@ -1107,7 +1107,18 @@ static void CmdTof(const char* arg) {
         return;
     }
     if (strncmp(arg, "diag", 4) == 0) {
+        // 驱动把总线常开着（恢复复用同一条总线）→ 先暂停驱动、持住 I/O 锁，再诊断；成对释放
+        TofSensor* t = Application::GetInstance().tof_sensor();
+        if (t == nullptr) {
+            printf("TOF 未启动（看启动日志 TofFall）\n");
+            return;
+        }
+        if (!t->DiagBegin()) {
+            printf("TOF 诊断占用失败（已有诊断在跑 / 驱动未启动）\n");
+            return;
+        }
         tof_diag::Run();
+        t->DiagEnd();
         return;
     }
     if (strncmp(arg, "xshut", 5) == 0) {
@@ -1251,10 +1262,11 @@ static void CmdTof(const char* arg) {
 // 自检期间真实中断暂停、触发强制关闭。每项打印「期望 vs 实际」；期望值见设计 specs/2026-12-02-vl53l0x-tof.md §8。
 static void CmdTofSim(const char* arg) {
     TofSensor* tof = Application::GetInstance().tof_sensor();
-    if (tof == nullptr || !tof->ready()) {
-        printf("TOF 未就绪（看启动日志 TofFall）\n");
+    if (tof == nullptr) {
+        printf("TOF 未启动（看启动日志 TofFall）\n");
         return;
     }
+    // 2026-12-03：注入只需要驱动任务在跑（不需要传感器就绪）—— 模块坏掉时正好用 tofsim 验证计数/触发逻辑
     struct Wave {
         const char* name;
         const char* desc;

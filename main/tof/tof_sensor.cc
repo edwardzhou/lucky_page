@@ -127,6 +127,10 @@ void TofSensor::Teardown() {
         vSemaphoreDelete(mutex_);
         mutex_ = nullptr;
     }
+    if (io_mutex_ != nullptr) {
+        vSemaphoreDelete(io_mutex_);
+        io_mutex_ = nullptr;
+    }
 }
 
 // ============================================================================
@@ -134,6 +138,16 @@ void TofSensor::Teardown() {
 // ============================================================================
 bool TofSensor::InitChip(int64_t deadline_us) {
     if (!impl_) return false;
+    // 整条初始化链独占总线（递归锁：内部还会再取，例如 Params()/EnvironmentProbe 的调用方）
+    struct IoGuard {
+        TofSensor* self;
+        bool held;
+        ~IoGuard() {
+            if (held) self->IoUnlock();
+        }
+    };
+    if (!IoLock()) return false;
+    IoGuard guard{this, true};
     impl_->measuring = false;
     cal_fallback_.store(false);
     HardwareReset();
@@ -357,8 +371,9 @@ bool TofSensor::Start(const TofFallParams& params) {
     }
 
     if (mutex_ == nullptr) mutex_ = xSemaphoreCreateRecursiveMutex();
+    if (io_mutex_ == nullptr) io_mutex_ = xSemaphoreCreateRecursiveMutex();
     if (queue_ == nullptr) queue_ = xQueueCreate(kQueueLen, sizeof(Edge));
-    if (mutex_ == nullptr || queue_ == nullptr) {
+    if (mutex_ == nullptr || io_mutex_ == nullptr || queue_ == nullptr) {
         ESP_LOGW(TAG, "TOF 队列/互斥锁创建失败（内存不足）→ TOF 不可用");
         return false;
     }
@@ -430,6 +445,10 @@ void TofSensor::TaskLoop() {
         if (force_recover_.exchange(false)) {
             RecoverChip("外部请求重启");
         }
+        if (diag_hold_.load()) {   // 诊断占用总线（tof diag）：任务不碰 I2C
+            Tick();
+            continue;
+        }
         if (injecting_.load()) {
             Tick();
             continue;
@@ -445,10 +464,13 @@ void TofSensor::TaskLoop() {
 }
 
 void TofSensor::ServiceRun() {
+    // 全部芯片 I2C 都在 io_mutex 下：控制台 `tof restart`/`tof diag` 与任务不会同时碰总线
+    if (!IoLock()) return;
     if (ReadDataReady()) {
         ready_hits_.fetch_add(1);
         (void)ReadOneFrame(esp_timer_get_time());   // 失败已在内部记账（连败 → 总线复位/恢复）
     }
+    IoUnlock();
     CheckHealth();
 }
 
@@ -565,10 +587,8 @@ void TofSensor::RecoverChip(const char* why) {
         impl_->dev.i2c = impl_->i2c;
         impl_->dev.comms_speed_khz = static_cast<uint16_t>(TOF_I2C_HZ / 1000);
     }
-    // 初始化链要独占总线：与任务里的读帧互斥（递归锁；InitChip 内部也会 Lock 取参数）
-    Lock();
+    // 初始化链要独占总线：与任务里的读帧互斥（InitChip 自己会取 io_mutex，递归锁可再进）
     const bool ok = InitChip(esp_timer_get_time() + kInitDeadlineMs * 1000LL);
-    Unlock();
     if (ok) {
         recover_streak_.store(0);
         recoveries_.fetch_add(1);
@@ -747,13 +767,13 @@ bool TofSensor::SetStream(bool on) {
 
 bool TofSensor::StopRangingForTest() {
     if (!ready_.load() || !impl_) return false;
-    if (!Lock()) return false;
+    if (!IoLock()) return false;
     bool ok = false;
     if (impl_->measuring) {
         ok = VL53L0X_StopMeasurement(&impl_->dev) == VL53L0X_ERROR_NONE;
         impl_->measuring = false;
     }
-    Unlock();
+    IoUnlock();
     test_stopped_.store(true);
     ESP_LOGW(TAG, "自检：已主动停止测距（%s）→ 期望 ~1.5 s 后判停滞并原地重新初始化（观察 tof 停滞次数 +1）",
              ok ? "ok" : "失败");
@@ -785,7 +805,8 @@ bool TofSensor::InjectFrame(int mm, bool valid) {
 }
 
 bool TofSensor::BeginInjection() {
-    if (!ready_.load() || injecting_.exchange(true)) return false;
+    // 注入只需要"驱动任务在跑"，**不要求传感器就绪** —— 模块坏掉时正好用 tofsim 验证计数/触发逻辑
+    if (task_ == nullptr || injecting_.exchange(true)) return false;
     if (Lock()) {
         filter_.SyncInitial(esp_timer_get_time(), false);   // 从畅通重新起步（计数保留）
         if (queue_ != nullptr) xQueueReset(queue_);
@@ -793,6 +814,22 @@ bool TofSensor::BeginInjection() {
     }
     ESP_LOGI(TAG, "tofsim 开始：暂停真实读帧，过滤器从畅通重新起步（计数保留）");
     return true;
+}
+
+bool TofSensor::DiagBegin() {
+    if (task_ == nullptr || io_mutex_ == nullptr) return false;
+    if (diag_hold_.exchange(true)) return false;
+    if (!IoLock()) {
+        diag_hold_.store(false);
+        return false;
+    }
+    // 任务从此跳过所有 I2C（只做 Tick）；当前正在进行的读帧已经等它做完
+    return true;
+}
+
+void TofSensor::DiagEnd() {
+    if (!diag_hold_.exchange(false)) return;
+    IoUnlock();
 }
 
 void TofSensor::EndInjection() {

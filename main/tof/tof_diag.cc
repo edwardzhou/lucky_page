@@ -259,17 +259,21 @@ void Run() {
            static_cast<int>(TOF_I2C_SDA_GPIO), static_cast<int>(TOF_I2C_SCL_GPIO), label);
     printf("开机以来 I2C：失败 %u 次、被重试吸收 %u 次（被吸收 = 总线已经临界）\n",
            static_cast<unsigned>(tof_i2c::Errors()), static_cast<unsigned>(tof_i2c::Retries()));
-    if (tof_i2c::Ready()) {
-        printf("I2C 总线正被 TOF 驱动占用（后台重试的 1~2 s 窗口），等几秒再跑一次 tof diag\n");
-        return;
-    }
+    // 驱动把总线常开着（恢复时复用同一条总线）→ 串口侧先 `DiagBegin()` 暂停驱动并持住 I/O 锁再进来。
+    // 这里只判断「总线是不是本次诊断自己建的」：自己建的才做空闲电平采样、才在结束时关掉。
+    const bool own_bus = !tof_i2c::Ready();
 
-    // ---------- ① 空闲电平 ----------
-    const Idle idle = SampleIdleLines();
-    printf("① 空闲线路：SDA(G%d) 悬空=%c 内部上拉=%c；SCL(G%d) 悬空=%c 内部上拉=%c；开上拉采样 %d 次：SDA 低 %d 次、SCL 低 %d 次\n",
-           static_cast<int>(TOF_I2C_SDA_GPIO), idle.sda_float ? 'H' : 'L', idle.sda_pu ? 'H' : 'L',
-           static_cast<int>(TOF_I2C_SCL_GPIO), idle.scl_float ? 'H' : 'L', idle.scl_pu ? 'H' : 'L',
-           kIdleSamples, idle.low_sda, idle.low_scl);
+    // ---------- ① 空闲电平（只有自己建总线时才做：驱动持有总线时引脚归 I2C，不能重新配置成 GPIO） ----------
+    Idle idle;
+    if (own_bus) {
+        idle = SampleIdleLines();
+        printf("① 空闲线路：SDA(G%d) 悬空=%c 内部上拉=%c；SCL(G%d) 悬空=%c 内部上拉=%c；开上拉采样 %d 次：SDA 低 %d 次、SCL 低 %d 次\n",
+               static_cast<int>(TOF_I2C_SDA_GPIO), idle.sda_float ? 'H' : 'L', idle.sda_pu ? 'H' : 'L',
+               static_cast<int>(TOF_I2C_SCL_GPIO), idle.scl_float ? 'H' : 'L', idle.scl_pu ? 'H' : 'L',
+               kIdleSamples, idle.low_sda, idle.low_scl);
+    } else {
+        printf("① 空闲电平：驱动持有 I2C 总线（引脚归 I2C），跳过线路采样\n");
+    }
     if (idle.sda_float == 0 || idle.scl_float == 0) {
         printf("   ⚠ 悬空读不到高：模块的外部上拉没起作用（模块没供电，或上拉接在没电的 VIN 上）\n");
     }
@@ -278,7 +282,7 @@ void Run() {
     }
 
     // ---------- ②③ 总线完整性 + 写读回 ----------
-    esp_err_t e = tof_i2c::OpenBus(TOF_I2C_SDA_GPIO, TOF_I2C_SCL_GPIO, TOF_I2C_HZ);
+    esp_err_t e = own_bus ? tof_i2c::OpenBus(TOF_I2C_SDA_GPIO, TOF_I2C_SCL_GPIO, TOF_I2C_HZ) : ESP_OK;
     if (e != ESP_OK) {
         printf("建 I2C 总线失败：%s（两根线被拉死时驱动建不起来）\n", esp_err_to_name(e));
         return;
@@ -312,11 +316,11 @@ void Run() {
     printf("③ 写读回（0x0A 交替写 0x04/0x00 共 %d 次 @%s）：事务失败 %d、读回不符 %d → %s\n", kWrLoops, label,
            wr.err, wr.mismatch,
            (wr.err == 0 && wr.mismatch == 0) ? "写路径可靠" : "⚠ 写路径不可靠（初始化写的调优表可能没写对）");
-    tof_i2c::CloseBus();
+    if (own_bus) tof_i2c::CloseBus();   // 驱动自己建的总线不能关：它随后还要用
 
     // ---------- ④ XSHUT 硬复位 → 上电快照 ----------
     XshutReset();
-    e = tof_i2c::OpenBus(TOF_I2C_SDA_GPIO, TOF_I2C_SCL_GPIO, TOF_I2C_HZ);
+    e = own_bus ? tof_i2c::OpenBus(TOF_I2C_SDA_GPIO, TOF_I2C_SCL_GPIO, TOF_I2C_HZ) : ESP_OK;
     if (e != ESP_OK) {
         printf("④ XSHUT 复位后建 I2C 总线失败：%s\n", esp_err_to_name(e));
         return;
@@ -324,7 +328,7 @@ void Run() {
     dev = nullptr;
     if (tof_i2c::AddDevice(TOF_I2C_ADDR, TOF_I2C_HZ, &dev) != ESP_OK) {
         printf("④ XSHUT 复位后 0x%02X 无应答（模块没起来：XSHUT 接线/供电/模块坏）\n", static_cast<unsigned>(TOF_I2C_ADDR));
-        tof_i2c::CloseBus();
+        if (own_bus) tof_i2c::CloseBus();
         return;
     }
     const Image por = Snap(dev);
@@ -404,12 +408,14 @@ void Run() {
                cal_code, static_cast<unsigned>(vhv), static_cast<unsigned>(phase), buf);
     }
     (void)RawWrite(dev, 0x00, 0x00);
-    tof_i2c::Close(dev);   // 先删设备句柄再删总线（总线上还挂着设备时 i2c_del_master_bus 会失败并泄漏总线）
+    // 先删设备句柄再删总线（总线上还挂着设备时 i2c_del_master_bus 会失败并泄漏总线）；驱动建的总线不关
+    tof_i2c::RemoveDevice(dev);
+    if (own_bus) tof_i2c::CloseBus();
 
     // ---------- 结论 ----------
     SpeedLabel(TOF_I2C_HZ, label, sizeof(label));
-    const bool bus_bad = idle.low_sda != 0 || idle.low_scl != 0 || idle.sda_float == 0 || idle.scl_float == 0 ||
-                         wr.err != 0 || wr.mismatch != 0 || at[1].Bad() >= 5;
+    const bool idle_bad = own_bus && (idle.low_sda != 0 || idle.low_scl != 0 || idle.sda_float == 0 || idle.scl_float == 0);
+    const bool bus_bad = idle_bad || wr.err != 0 || wr.mismatch != 0 || at[1].Bad() >= 5;
     printf("==== 结论 ====\n");
     if (at[0].Bad() == 0 && at[1].Bad() >= 5) {
         printf("· 总线：10 kHz 全好、%s 有 %d/%d 次出错 → 速率余量不足（线太长/上拉太弱/地线太细）\n", label,

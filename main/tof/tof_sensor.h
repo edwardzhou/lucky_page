@@ -109,6 +109,11 @@ public:
     TofStatus Status() const;
     /// 手动重启：XSHUT 硬复位 + 重新初始化（同步执行，≤2.5 s）。计数保留。
     bool Restart();
+    /// 诊断占用（串口 `tof diag` 用）：暂停任务里的 I2C 并**持住 I/O 锁**（等当前事务结束）。
+    /// 成功后调用方可在同一条总线上用 `tof_i2c::AddDevice/RemoveDevice` 直接操作芯片；必须成对调用 DiagEnd()。
+    /// @return false = 已有诊断在跑 / 驱动未启动
+    bool DiagBegin();
+    void DiagEnd();
     /// 计数与统计清零（不打断进行中的下落）
     void ResetCounter();
     /// 流式模式：每帧打一行日志、触发强制关闭（读帧本来就是逐帧轮询，这里只切日志/触发开关）
@@ -152,6 +157,12 @@ private:
     void Tick();
     void OnFilterEvent(const TofFallEvent& ev);
     void Teardown();
+    bool IoLock() const {
+        return io_mutex_ != nullptr && xSemaphoreTakeRecursive(io_mutex_, portMAX_DELAY) == pdTRUE;
+    }
+    void IoUnlock() const {
+        if (io_mutex_ != nullptr) xSemaphoreGiveRecursive(io_mutex_);
+    }
     bool Lock() const {
         return mutex_ != nullptr && xSemaphoreTakeRecursive(mutex_, portMAX_DELAY) == pdTRUE;
     }
@@ -178,7 +189,8 @@ private:
     std::function<void(const TofFallEvent&)> fall_cb_;
     QueueHandle_t queue_ = nullptr;      ///< 注入帧队列
     TaskHandle_t task_ = nullptr;
-    SemaphoreHandle_t mutex_ = nullptr;  ///< 递归锁：串行化 ST API 访问与过滤器/状态读写
+    SemaphoreHandle_t mutex_ = nullptr;     ///< 状态/过滤器锁（**不长持**：绝不跨 I2C 事务，HTTP 读 Status 不会被初始化卡住）
+    SemaphoreHandle_t io_mutex_ = nullptr;  ///< I2C 互斥：任务、控制台重启、诊断共用；递归（InitChip 内部会再进）
     std::atomic<bool> ready_{false};
     std::atomic<bool> degraded_{false};
     std::atomic<int> state_{0};          ///< 0 = 未就绪/恢复中，1 = 测距中
@@ -199,6 +211,7 @@ private:
     std::atomic<int64_t> next_retry_us_{0};       ///< 下一次恢复尝试时刻
     std::atomic<bool> init_busy_{false};          ///< 初始化/恢复进行中（Start、Restart、任务恢复互斥）
     std::atomic<bool> force_recover_{false};      ///< 外部请求恢复（tof restart / 自检）
+    std::atomic<bool> diag_hold_{false};          ///< 诊断占用中：任务跳过所有 I2C（tof diag）
     std::atomic<bool> test_stopped_{false};       ///< 自检主动停止测距（等健康检查触发恢复）
     std::atomic<bool> cal_fallback_{false};
     std::atomic<int> fail_reason_{0};
