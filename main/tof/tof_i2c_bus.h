@@ -32,15 +32,18 @@ void CloseBus();
 /// 删设备句柄 + 删总线（幂等；传 nullptr 只删总线）
 void Close(i2c_master_dev_handle_t dev);
 
-/// 单次写事务（寄存器地址 + 数据一起发）。返回 esp_err_t；失败计入 Errors()
-int32_t Write(i2c_master_dev_handle_t dev, const uint8_t* data, size_t len);
+/// 单次写事务（寄存器地址 + 数据一起发）。超时/NACK 后自动重发（最多 3 次，间隔 3 ms）；
+/// 只有全部失败才返回错误并计入 Errors()（被吸收的重发计入 Retries()）
+esp_err_t Write(i2c_master_dev_handle_t dev, const uint8_t* data, size_t len);
 
-/// 写后读（先发寄存器地址，再重复起始读 len 字节）。返回 esp_err_t；失败计入 Errors()
-int32_t WriteRead(i2c_master_dev_handle_t dev, const uint8_t* tx, size_t tx_len, uint8_t* rx,
-                  size_t rx_len);
+/// 写后读（先发寄存器地址，再重复起始读 len 字节）。同样带事务级重试
+esp_err_t WriteRead(i2c_master_dev_handle_t dev, const uint8_t* tx, size_t tx_len, uint8_t* rx,
+                   size_t rx_len);
 
-/// 上电以来 I2C 事务失败累计（串口 `tof` / `GET /api/tof` 诊断用；持续增长 = 接线/供电问题）
+/// 上电以来 I2C 事务失败累计（3 次重试都失败才算一次；串口 `tof` / `GET /api/tof` 诊断用；持续增长 = 接线/供电问题）
 uint32_t Errors();
+/// 上电以来被重试吸收的事务毛刺累计（>0 说明总线处于临界：速率/线材/上拉余量不够）
+uint32_t Retries();
 
 /// 总线恢复（SCL 被从机拉死时 9 个时钟解锁）。总线未建 → ESP_ERR_INVALID_STATE。
 esp_err_t Reset();

@@ -89,6 +89,7 @@ void IRAM_ATTR TofSensor::Isr(void* arg) {
 // ============================================================================
 bool TofSensor::Start(const TofFallParams& params) {
     if (ready_.load()) return true;
+    cal_fallback_.store(false);   // 每次启动重新判定
 
     // ⓪-a 先硬复位传感器（XSHUT 接 G18；悬空时 TOF_XSHUT_GPIO<0 空操作）：
     //     模块卡死/半初始化时只有断电或拉 XSHUT 能恢复，而 VIN 常电、ESP32 复位不会复位它
@@ -152,9 +153,22 @@ bool TofSensor::Start(const TofFallParams& params) {
                      tof_i2c::Errors());
             st = VL53L0X_ERROR_NONE;
         }
-        if ((st = Step("PerformRefCalibration", VL53L0X_PerformRefCalibration(dev, &vhv, &phase))) !=
-            VL53L0X_ERROR_NONE) {
-            break;
+        // 参考校准（VHV/相位）：2026-12-03 真机出现过 SPAD 与 Ref 两步同时瞬间报 -20（CONTROL_FAIL），
+        // 退避重试 60 次（每 60 s）全部失败 → TOF 整天不可用。先原地重试 3 次；仍失败则**用默认校准值继续**
+        // （DataInit 已装入出厂校准；精度略降，但"能测距 + ⚠ 标记"好过"整天未就绪"—— 规则 7 降级不 abort）。
+        for (int attempt = 1; attempt <= 3; ++attempt) {
+            st = VL53L0X_PerformRefCalibration(dev, &vhv, &phase);
+            if (st == VL53L0X_ERROR_NONE) break;
+            ESP_LOGW(TAG, "参考校准第 %d/3 次失败（错误码 %d，I2C 失败累计 %u）", attempt, static_cast<int>(st),
+                     tof_i2c::Errors());
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (st != VL53L0X_ERROR_NONE) {
+            ESP_LOGE(TAG, "参考校准 3 次均失败（错误码 %d）→ ⚠ 用默认校准值继续（精度可能略降）；环境探针见下一行",
+                     static_cast<int>(st));
+            EnvironmentProbe(dev);
+            cal_fallback_ = true;
+            st = VL53L0X_ERROR_NONE;
         }
         if ((st = Step("LimitCheck sigma en",
                        VL53L0X_SetLimitCheckEnable(dev, VL53L0X_CHECKENABLE_SIGMA_FINAL_RANGE, 1))) !=
@@ -322,6 +336,48 @@ bool TofSensor::Start(const TofFallParams& params) {
     // prime：把基线读之后传感器再次拉低的 INT 清干净（否则 GPIO1 常低、没有下一个下降沿）
     ReadFrame(esp_timer_get_time());
     return true;
+}
+
+// 环境探针：校准失败时手动做一次单次测距，把传感器的"所见"打出来，让下一次失败自己说明原因
+// （强光直射 → 环境光远高于平时的 ~0.05 Mcps；物体贴着 → 距离 < 30 mm；传感器不开始测量 → 单次测距也报错）。
+// 探针可能把设备留在单次测距模式，Start() 随后会 SetDeviceMode(CONTINUOUS) 覆盖。
+void TofSensor::EnvironmentProbe(void* devp) {
+    VL53L0X_DEV dev = static_cast<VL53L0X_DEV>(devp);
+    VL53L0X_RangingMeasurementData_t d{};
+    const VL53L0X_Error st = VL53L0X_PerformSingleRangingMeasurement(dev, &d);
+    if (st != VL53L0X_ERROR_NONE) {
+        ESP_LOGW(TAG, "环境探针：单次测距失败（错误码 %d，I2C 失败累计 %u）→ 传感器不开始测量，与校准失败同源",
+                 static_cast<int>(st), tof_i2c::Errors());
+        // 决定性探针：手动启动一次测量，逐毫秒读 RESULT__INTERRUPT_STATUS(0x54 的高 4 位 = 新测量就绪)，
+        // 100 ms 内若始终为 0 → 测量从未完成 = 激光器/供电问题（数字部分能读寄存器不代表 VCSEL 能点亮）
+        uint8_t go = 0x00;
+        (void)VL53L0X_WrByte(dev, 0x00, go);   // SYSTEM__MODE_START = 0（空闲）
+        vTaskDelay(pdMS_TO_TICKS(2));
+        go = 0x01;
+        (void)VL53L0X_WrByte(dev, 0x00, go);   // 启动（沿用上一次 SetDeviceMode 的单次/连续模式）
+        int ready_at = -1; uint8_t last = 0xFF; int reads_ok = 0;
+        for (int ms = 0; ms < 100; ++ms) {
+            uint8_t v = 0;
+            if (VL53L0X_RdByte(dev, 0x54, &v) == VL53L0X_ERROR_NONE) { ++reads_ok; last = v; }
+            if ((last & 0x07) != 0) { ready_at = ms; break; }   // bit0..2 = 新测量就绪（非 0）
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+        char when[24];
+        snprintf(when, sizeof(when), ready_at >= 0 ? "%d ms" : "从未", ready_at);
+        ESP_LOGW(TAG, "环境探针：启动测量后 100 ms 内 RESULT__RANGE_STATUS 读 %d/100 次成功，就绪于 %s，末值 0x%02X%s",
+                 reads_ok, when, last,
+                 ready_at < 0 && reads_ok > 90 ? " → 测量从不完成：查模块 VIN 供电/激光器（读寄存器 OK ≠ 能发激光）" : "");
+        (void)VL53L0X_WrByte(dev, 0x00, 0x00);
+        (void)VL53L0X_ClearInterruptMask(dev, 0);
+        return;
+    }
+    ESP_LOGW(TAG,
+             "环境探针：状态 %d，距离 %d mm，回波 %.2f Mcps，环境光 %.2f Mcps，SPAD %d"
+             "（环境光远高于平时的 ~0.05 Mcps = 强光直射；距离 < 30 mm = 有物体贴着）",
+             static_cast<int>(d.RangeStatus), static_cast<int>(d.RangeMilliMeter),
+             static_cast<double>(d.SignalRateRtnMegaCps) / 65536.0,
+             static_cast<double>(d.AmbientRateRtnMegaCps) / 65536.0, static_cast<int>(d.EffectiveSpadRtnCount));
+    (void)VL53L0X_ClearInterruptMask(dev, 0);
 }
 
 void TofSensor::HardwareReset() {
@@ -690,9 +746,11 @@ TofSensor::TofStatus TofSensor::Status() const {
     s.interrupts = interrupts_.load();
     s.frames = frames_.load();
     s.i2c_errors = tof_i2c::Errors();
+    s.i2c_retries = tof_i2c::Retries();
     s.queue_overflow = overflow_.load();
     s.stalls = stalls_.load();
     s.recover_fails = recover_fails_.load();
+    s.cal_fallback = cal_fallback_.load();
     {
         const int64_t lf = last_frame_us_.load();
         s.last_frame_age_ms = (lf > 0) ? (esp_timer_get_time() - lf) / 1000 : -1;

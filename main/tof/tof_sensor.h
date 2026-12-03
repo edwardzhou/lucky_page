@@ -51,11 +51,13 @@ public:
         bool last_valid = false;     ///< 最近一帧是否有效（无目标时 0 mm 也算无效）
         int64_t interrupts = 0;      ///< ISR 看到的沿数
         int64_t frames = 0;          ///< 喂给过滤器的帧数（含注入）
-        int64_t i2c_errors = 0;      ///< I2C 事务失败累计（tof_i2c_bus 计数）
+        int64_t i2c_errors = 0;      ///< I2C 事务失败累计（3 次重试都失败才算；tof_i2c_bus 计数）
+        int64_t i2c_retries = 0;     ///< 被事务级重试吸收的毛刺累计（>0 = 总线临界）
         int64_t queue_overflow = 0;  ///< 队列满而丢弃的事件数
         int64_t last_frame_age_ms = -1;  ///< 距最近一帧的毫秒数（-1 = 还没有帧）—— 停滞诊断
         uint32_t stalls = 0;         ///< 判为「静默停滞」并触发自愈的次数（运行期累计）
         uint32_t recover_fails = 0;  ///< 连续自愈失败次数（>0 = 正在退避重试；成功归零）
+        bool cal_fallback = false;   ///< ⚠ 参考校准失败、用默认校准值继续（精度可能略降；环境探针日志有原因）
         bool stream = false;         ///< 流式模式
         bool injecting = false;      ///< tofsim 自检中（真实中断已暂停）
         int int_level = -1;          ///< INT 脚当前电平（最近一次中断时的采样）
@@ -87,6 +89,8 @@ public:
     /// 用 XSHUT 硬复位传感器（拉低 10 ms → 释放 → 等 3 ms）。TOF_XSHUT_GPIO < 0 时空操作。
     /// 真机踩到：模块卡死（I2C 失败暴涨、DataInit/SPAD 全报 -20）后只能靠它恢复，重启 ESP32 无效。
     void HardwareReset();
+    /// 校准失败时的诊断：单次测距并打印距离/回波/环境光/SPAD（ST 类型不进头文件，用 void* 传 VL53L0X_DEV）
+    void EnvironmentProbe(void* dev);
     bool ready() const { return ready_.load(); }
 
     /// 运行期改参数（任意线程）：先过校验，失败返回 false 且不改；成功 → 阈值写寄存器 + 过滤器参数立即生效。
@@ -183,6 +187,7 @@ private:
     std::atomic<bool> recover_requested_{false};   ///< 降级自愈任务已在跑（避免重复创建）
     std::atomic<uint32_t> recover_delay_ms_{3000};  ///< 本次恢复任务的延迟（自愈失败按退避加大）
     std::atomic<uint32_t> recover_fails_{0};        ///< 连续自愈失败次数（成功归零；进 Status 供排障）
+    std::atomic<bool> cal_fallback_{false};         ///< ⚠ 本次启动参考校准失败、用默认校准值继续（精度可能略降）
     // 以下只在持锁时读写
     TofFallParams params_{kDefaults};
     int last_mm_ = 0;

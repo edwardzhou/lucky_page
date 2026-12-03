@@ -1714,11 +1714,13 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(s, "last_frame_age_ms", (double)st.last_frame_age_ms);
     cJSON_AddNumberToObject(s, "stalls", (double)st.stalls);
     cJSON_AddNumberToObject(s, "recover_fails", (double)st.recover_fails);
+    cJSON_AddBoolToObject(s, "cal_fallback", st.cal_fallback);
     cJSON_AddNumberToObject(s, "last_sig_mcps", st.last_sig_mcps);
     cJSON_AddNumberToObject(s, "last_amb_mcps", st.last_amb_mcps);
     cJSON_AddNumberToObject(s, "last_spads", st.last_spads);
     cJSON_AddNumberToObject(s, "interrupts", (double)st.interrupts);
     cJSON_AddNumberToObject(s, "i2c_errors", (double)st.i2c_errors);
+    cJSON_AddNumberToObject(s, "i2c_retries", (double)st.i2c_retries);
     cJSON_AddNumberToObject(s, "queue_overflow", (double)st.queue_overflow);
     cJSON_AddNumberToObject(s, "int_level", st.int_level);
     cJSON_AddNumberToObject(s, "stack_high_water", st.stack_high_water);

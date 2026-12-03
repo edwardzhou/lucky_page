@@ -4,6 +4,8 @@
 #include <atomic>
 
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 namespace tof_i2c {
 
@@ -12,8 +14,16 @@ namespace {
 constexpr int kXferTimeoutMs = 50;
 // 探测超时：地址无应答时驱动立即返回 ESP_ERR_NOT_FOUND，不会等满
 constexpr int kProbeTimeoutMs = 50;
+// 事务级重试：2026-12-03 真机 —— 同一模块、同一固件，昨晚 50 kHz 连续数分钟 0 失败，今早每一步初始化都有
+// 一定概率 NACK/超时（ST API 把它映射成 -20 CONTROL_INTERFACE），而 10 kHz 软件 I2C 连探 3/3 全 ACK：
+// 硬件 I2C 在 50 kHz 下处于**临界**（温度/线材/电平转换器边缘都能让临界点漂移）。
+// 对读事务重发是幂等的；写事务重发对本器件也安全（写的是配置/启动/清中断寄存器，重复写结果相同）。
+// 只有 3 次都失败才算一次失败（错误计数不再把被吸收的毛刺算进去，另有 retries 计数可查）。
+constexpr int kXferRetryMax = 3;
+constexpr int kXferRetryGapMs = 3;
 
 std::atomic<uint32_t> s_errors{0};
+std::atomic<uint32_t> s_retries{0};
 i2c_master_bus_handle_t s_bus = nullptr;
 
 void Count(esp_err_t e) {
@@ -22,6 +32,7 @@ void Count(esp_err_t e) {
 }  // namespace
 
 bool Ready() { return s_bus != nullptr; }
+uint32_t Retries() { return s_retries.load(); }
 
 esp_err_t OpenBus(int sda_gpio, int scl_gpio, uint32_t hz) {
     if (s_bus != nullptr) return ESP_ERR_INVALID_STATE;
@@ -98,23 +109,39 @@ void Close(i2c_master_dev_handle_t dev) {
     CloseBus();
 }
 
-int32_t Write(i2c_master_dev_handle_t dev, const uint8_t* data, size_t len) {
+esp_err_t Write(i2c_master_dev_handle_t dev, const uint8_t* data, size_t len) {
     if (dev == nullptr) {
         Count(ESP_ERR_INVALID_ARG);
         return ESP_ERR_INVALID_ARG;
     }
-    const esp_err_t e = i2c_master_transmit(dev, data, len, kXferTimeoutMs);
+    esp_err_t e = ESP_OK;
+    for (int attempt = 1; attempt <= kXferRetryMax; ++attempt) {
+        e = i2c_master_transmit(dev, data, len, kXferTimeoutMs);
+        if (e == ESP_OK) {
+            if (attempt > 1) s_retries.fetch_add(1, std::memory_order_relaxed);
+            return ESP_OK;
+        }
+        if (attempt < kXferRetryMax) vTaskDelay(pdMS_TO_TICKS(kXferRetryGapMs));
+    }
     Count(e);
     return e;
 }
 
-int32_t WriteRead(i2c_master_dev_handle_t dev, const uint8_t* tx, size_t tx_len, uint8_t* rx,
-                  size_t rx_len) {
+esp_err_t WriteRead(i2c_master_dev_handle_t dev, const uint8_t* tx, size_t tx_len, uint8_t* rx,
+                   size_t rx_len) {
     if (dev == nullptr) {
         Count(ESP_ERR_INVALID_ARG);
         return ESP_ERR_INVALID_ARG;
     }
-    const esp_err_t e = i2c_master_transmit_receive(dev, tx, tx_len, rx, rx_len, kXferTimeoutMs);
+    esp_err_t e = ESP_OK;
+    for (int attempt = 1; attempt <= kXferRetryMax; ++attempt) {
+        e = i2c_master_transmit_receive(dev, tx, tx_len, rx, rx_len, kXferTimeoutMs);
+        if (e == ESP_OK) {
+            if (attempt > 1) s_retries.fetch_add(1, std::memory_order_relaxed);
+            return ESP_OK;
+        }
+        if (attempt < kXferRetryMax) vTaskDelay(pdMS_TO_TICKS(kXferRetryGapMs));
+    }
     Count(e);
     return e;
 }

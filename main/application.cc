@@ -346,7 +346,7 @@ void Application::InitTofSensor() {
     if (!tof_sensor_->Start(params)) {
         // 模块上电后可能需要数秒才可读（真机实测：型号寄存器前 ~5 s 读不出）→ 后台每 1 s 重试，最多 20 次；
         // 不阻塞开机（规则 7：TOF 失败只降级）
-        ESP_LOGW(TAG, "TOF 未就绪（不影响抽奖/打印；原因见上方 TofFall 日志，串口 tof 可查；后台每 1 s 重试，最多 20 次）");
+        ESP_LOGW(TAG, "TOF 未就绪（不影响抽奖/打印；原因见上方 TofFall 日志/「环境探针」，串口 tof 可查；后台按退避持续重试）");
         if (xTaskCreate(TofRetryEntry, "tof_retry", 5120, this, kMainTaskPrio - 1, nullptr) != pdPASS) {
             ESP_LOGW(TAG, "TOF 重试任务创建失败（TOF 保持不可用）");
         }
@@ -358,19 +358,25 @@ void Application::InitTofSensor() {
 
 void Application::TofRetryEntry(void* arg) {
     auto* self = static_cast<Application*>(arg);
-    for (int i = 1; i <= 3; ++i) {   // 温和重试：每次都是一次完整初始化，避免猛敲传感器（真机会被敲到 I2C 卡死）
-        vTaskDelay(pdMS_TO_TICKS(3000));
+    // 开机 Start() 失败后的后台重试：**永不放弃**，按 3 s×3 → 10 s×3 → 30 s×2 → 60 s 封顶退避。
+    // 2026-12-03 真机：旧实现只试 3 次×3 s 就停 → 开机那一会校准不收敛（强光/贴着物体）设备就整天"未就绪"，
+    // 而"就绪后降级"路径却有退避重试 —— 两条路径必须同一套语义（规则 7：降级，但不该放弃恢复）。
+    for (int i = 1;; ++i) {
+        const uint32_t delay_ms = i <= 3 ? 3000 : i <= 6 ? 10000 : i <= 8 ? 30000 : 60000;
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
         if (self->tof_sensor_->Start(self->tof_params_)) {
             const TofFallParams p = self->tof_sensor_->Params();
-            ESP_LOGI(TAG, "TOF 就绪（后台重试第 %d 次成功）：SDA=G%d SCL=G%d INT=G%d，阈值 %d mm，连续 %d 帧，触发=%s",
-                     i, (int)TOF_I2C_SDA_GPIO, (int)TOF_I2C_SCL_GPIO, (int)TOF_INT_GPIO, p.threshold_mm,
-                     p.confirm_frames, p.trigger ? "开" : "关");
+            ESP_LOGI(TAG, "TOF 就绪（后台重试第 %d 次成功）：SDA=G%d SCL=G%d INT=G%d，窗口 %d~%d mm，连续 %d 帧，触发=%s",
+                     i, (int)TOF_I2C_SDA_GPIO, (int)TOF_I2C_SCL_GPIO, (int)TOF_INT_GPIO, p.near_mm,
+                     p.threshold_mm, p.confirm_frames, p.trigger ? "开" : "关");
             vTaskDelete(nullptr);
             return;
         }
+        if (i == 3 || i == 6 || i == 8 || i % 10 == 0) {
+            ESP_LOGW(TAG, "TOF 后台重试第 %d 次仍不可用（继续每 %u s 重试；不影响抽奖/打印；原因见上方 TofFall「环境探针」）",
+                     i, delay_ms / 1000);
+        }
     }
-    ESP_LOGW(TAG, "TOF 后台重试 10 次仍不可用（不影响抽奖/打印；接线/供电确认后重启或跑 tof scan）");
-    vTaskDelete(nullptr);
 }
 
 bool Application::PrintTemplateForTest(const ReceiptTemplateV3& tmpl) {

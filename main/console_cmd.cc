@@ -1097,10 +1097,11 @@ static void CmdTof(const char* arg) {
                         st.params.confirm_frames != TOF_CONFIRM_FRAMES ||
                         st.params.cooldown_ms != TOF_COOLDOWN_MS || st.params.gap_merge_ms != TOF_GAP_MERGE_MS ||
                         st.params.min_sig_x100 != TOF_MIN_SIG_X100;
-    printf("  参数: 窗口 %d~%d mm%s  连续 %d 帧  冷却 %d ms  合并窗口 %d ms  回波门限 %d.%02d Mcps  触发=%s\n",
+    printf("  参数: 窗口 %d~%d mm%s  连续 %d 帧  冷却 %d ms  合并窗口 %d ms  回波门限 %d.%02d Mcps  触发=%s%s\n",
            st.params.near_mm, st.params.threshold_mm, custom ? "（已自定义）" : "", st.params.confirm_frames,
            st.params.cooldown_ms, st.params.gap_merge_ms, st.params.min_sig_x100 / 100, st.params.min_sig_x100 % 100,
-           st.params.trigger ? "开" : "关");
+           st.params.trigger ? "开" : "关",
+           st.cal_fallback ? "  ⚠ 本次启动参考校准失败、用默认校准值（精度可能略降，看日志「环境探针」）" : "");
     if (custom) {
         printf("        出厂 %d~%d mm / %d 帧 / %d ms / 合并 %d ms / 门限 %d.%02d；网页「红外测距」页或 tof set 可改\n",
                TOF_NEAR_MM, TOF_THRESHOLD_MM, TOF_CONFIRM_FRAMES, TOF_COOLDOWN_MS, TOF_GAP_MERGE_MS,
@@ -1122,8 +1123,9 @@ static void CmdTof(const char* arg) {
     } else {
         printf("  上次下落: 尚无\n");
     }
-    printf("  I2C 失败累计=%lld  队列溢出=%lld  任务栈余量=%u B%s\n", (long long)st.i2c_errors,
-           (long long)st.queue_overflow, st.stack_high_water, st.queue_overflow ? "（>0：任务被卡）" : "");
+    printf("  I2C 失败累计=%lld  重试吸收=%lld  队列溢出=%lld  任务栈余量=%u B%s\n", (long long)st.i2c_errors,
+           (long long)st.i2c_retries, (long long)st.queue_overflow, st.stack_high_water,
+           st.queue_overflow ? "（>0：任务被卡）" : "");
     if (st.last_frame_age_ms >= 0) {
         printf("  最近帧年龄=%lld ms%s  停滞自愈=%u 次  自愈失败=%u 次\n", (long long)st.last_frame_age_ms,
                st.last_frame_age_ms > (kTofStallUs / 1000) ? "（⚠ 已停滞）" : "", (unsigned)st.stalls,
