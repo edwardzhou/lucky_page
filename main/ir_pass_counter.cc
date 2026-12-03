@@ -29,6 +29,45 @@ const char* IrParamIssueText(IrParamIssue issue) {
     return "参数非法";
 }
 
+IrAllParamIssue IrAllParamsCheck(const IrDetectParams& p) {
+    // 范围（按结构体顺序）
+    if (p.min_block_us < kIrMinBlockMinUs || p.min_block_us > kIrMinBlockMaxUs) return IrAllParamIssue::kMinBlockRange;
+    if (p.gap_merge_us < kIrGapMergeMinUs || p.gap_merge_us > kIrGapMergeMaxUs) return IrAllParamIssue::kGapRange;
+    if (p.clear_confirm_us < kIrClearConfirmMinUs || p.clear_confirm_us > kIrClearConfirmMaxUs) {
+        return IrAllParamIssue::kClearConfirmRange;
+    }
+    if (p.quiet_exit_us < kIrQuietExitMinUs || p.quiet_exit_us > kIrQuietExitMaxUs) {
+        return IrAllParamIssue::kQuietExitRange;
+    }
+    if (p.chatter_edges < kIrChatterEdgesMin || p.chatter_edges > kIrChatterEdgesMax) {
+        return IrAllParamIssue::kChatterEdgesRange;
+    }
+    if (p.noisy_poll_us < kIrNoisyPollMinUs || p.noisy_poll_us > kIrNoisyPollMaxUs) {
+        return IrAllParamIssue::kNoisyPollRange;
+    }
+    // 关系
+    if (p.min_block_us >= p.gap_merge_us) return IrAllParamIssue::kMinNotLess;
+    if (p.clear_confirm_us >= p.gap_merge_us) return IrAllParamIssue::kClearNotLessGap;
+    if (p.quiet_exit_us < p.clear_confirm_us) return IrAllParamIssue::kQuietNotLessClear;
+    return IrAllParamIssue::kOk;
+}
+
+const char* IrAllParamIssueText(IrAllParamIssue issue) {
+    switch (issue) {
+        case IrAllParamIssue::kOk: return "参数合法";
+        case IrAllParamIssue::kMinBlockRange: return "最短有效遮挡必须在 0 ~ 100 毫秒之间";
+        case IrAllParamIssue::kGapRange: return "空隙合并窗口必须在 100 毫秒 ~ 10 秒之间";
+        case IrAllParamIssue::kClearConfirmRange: return "轮询畅通确认必须在 1 ~ 50 毫秒之间";
+        case IrAllParamIssue::kQuietExitRange: return "轮询退出安静时间必须在 5 ~ 1000 毫秒之间";
+        case IrAllParamIssue::kChatterEdgesRange: return "抖动判定边沿数必须在 20 ~ 2000 之间";
+        case IrAllParamIssue::kNoisyPollRange: return "输入异常判定时长必须在 1 ~ 60 秒之间";
+        case IrAllParamIssue::kMinNotLess: return "最短有效遮挡必须小于空隙合并窗口";
+        case IrAllParamIssue::kClearNotLessGap: return "轮询畅通确认必须小于空隙合并窗口（否则每个空隙都会结束经过）";
+        case IrAllParamIssue::kQuietNotLessClear: return "轮询退出安静时间必须不小于轮询畅通确认";
+    }
+    return "参数非法";
+}
+
 const char* IrStateName(IrPassState state) {
     switch (state) {
         case IrPassState::kIdle: return "畅通（等待物体）";

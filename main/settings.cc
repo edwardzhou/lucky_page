@@ -88,6 +88,10 @@ static const std::vector<IntField>& IntFields() {
         {"eth_dhcp",         &Settings::eth_dhcp_,          1},   // 以太网 1=DHCP / 0=静态（S3-ETH 板型）
         {"ir_min_blk_us",    &Settings::ir_min_block_us_,   1000},      // 红外最短有效遮挡（µs）
         {"ir_gap_mrg_us",    &Settings::ir_gap_merge_us_,   1000000},   // 红外空隙合并窗口（µs）
+        {"ir_clr_cfm_us",    &Settings::ir_clear_confirm_us_, 3000},    // 红外轮询畅通确认（µs）
+        {"ir_quiet_us",      &Settings::ir_quiet_exit_us_,  20000},     // 红外轮询退出安静时间（µs）
+        {"ir_chtr_edges",    &Settings::ir_chatter_edges_,  150},       // 红外抖动判定：10 ms 窗口内边沿数
+        {"ir_noisy_us",      &Settings::ir_noisy_poll_us_,  5000000},   // 红外输入异常判定时长（µs）
         {"tof_thr_mm",      &Settings::tof_thr_mm_,         TOF_THRESHOLD_MM},  // TOF 窗口外边界（远）mm
         {"tof_near_mm",     &Settings::tof_near_mm_,        TOF_NEAR_MM},       // TOF 窗口内边界（近）mm
         {"tof_confirm",     &Settings::tof_confirm_,        2},        // TOF 连续确认帧数

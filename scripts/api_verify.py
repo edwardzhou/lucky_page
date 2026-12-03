@@ -207,30 +207,53 @@ if code == 200:
     code2, data2, _ = call("GET", "/api/status")
     check("校时后 /api/status time_synced 或 now 合理", code2 == 200 and b"now" in data2)
 
-print("\n⑤c 红外计数时间参数（specs/2026-11-28-ir-params-ui；可逆：改 → 读回 → 还原；负例不落库）")
+print("\n⑤c 红外计数检测参数 6 项（specs/2026-11-28-ir-params-ui + specs/2026-12-03-ir-all-params；可逆：改 → 读回 → 还原；负例不落库）")
+IR_FIELDS = ("min_block_us", "gap_merge_us", "clear_confirm_us", "quiet_exit_us", "chatter_edges", "noisy_poll_us")
 code, data, _ = call("GET", "/api/ir")
 ir0 = json.loads(data) if code == 200 else None
-check("GET /api/ir 含参数/默认值/状态", ir0 is not None and "min_block_us" in ir0 and "defaults" in ir0
-      and "edge_rate" in ir0.get("status", {}), f"HTTP {code}: {data[:120]!r}")
+check("GET /api/ir 含 6 参数/默认值/范围/状态", ir0 is not None and all(k in ir0 for k in IR_FIELDS)
+      and all(k in ir0.get("defaults", {}) for k in IR_FIELDS)
+      and all(f"{k}_{s}" in ir0.get("range", {}) for k in IR_FIELDS for s in ("min", "max"))
+      and "polling" in ir0.get("status", {}) and "edge_rate" in ir0.get("status", {}),
+      f"HTTP {code}: {data[:120]!r}")
 expect_status("PUT 参数越界 → 400", "PUT", "/api/ir", 400, json.dumps({"min_block_us": 999999}))
 expect_status("PUT min == gap（都在范围内）→ 400", "PUT", "/api/ir", 400,
               json.dumps({"min_block_us": 100000, "gap_merge_us": 100000}))
 expect_status("PUT 非整数 → 400", "PUT", "/api/ir", 400, json.dumps({"gap_merge_us": 1000.5}))
 expect_status("PUT 缺字段 → 400", "PUT", "/api/ir", 400, "{}")
+# 2026-12-03 新增 4 项：范围负例必须用真正越界的值
+expect_status("PUT 畅通确认越界（0.999 ms）→ 400", "PUT", "/api/ir", 400, json.dumps({"clear_confirm_us": 999}))
+expect_status("PUT 退出安静越界（4.999 ms）→ 400", "PUT", "/api/ir", 400, json.dumps({"quiet_exit_us": 4999}))
+expect_status("PUT 抖动边沿数越界（10）→ 400", "PUT", "/api/ir", 400, json.dumps({"chatter_edges": 10}))
+expect_status("PUT 异常判定越界（0.999 s）→ 400", "PUT", "/api/ir", 400, json.dumps({"noisy_poll_us": 999999}))
+expect_status("PUT 关系：退出安静 < 畅通确认 → 400", "PUT", "/api/ir", 400,
+              json.dumps({"clear_confirm_us": 6000, "quiet_exit_us": 5000}))
+expect_status("PUT 新字段非整数 → 400", "PUT", "/api/ir", 400, json.dumps({"chatter_edges": 1.5}))
 if ir0 is not None:
+    after_bad = json.loads(call("GET", "/api/ir")[1])
+    check("负例后设备参数未变", all(after_bad.get(k) == ir0.get(k) for k in IR_FIELDS))
     try:
+        # 只传新增 4 项：缺省的 min/gap 必须沿用当前值（铁律 24：不能被"前一步的 ok"门禁跳过）
+        new4 = {"clear_confirm_us": 4000, "quiet_exit_us": 30000, "chatter_edges": 160, "noisy_poll_us": 6000000}
+        code, body, _ = call("PUT", "/api/ir", json.dumps(new4))
+        back = json.loads(call("GET", "/api/ir")[1])
+        check("PUT 合法值 → 200 且 GET 读回立即生效（4 新项）",
+              code == 200 and all(back.get(k) == v for k, v in new4.items()),
+              f"HTTP {code}；读回 " + "/".join(str(back.get(k)) for k in new4))
+        check("PUT 只传新字段：min/gap 沿用当前值", back.get("min_block_us") == ir0.get("min_block_us")
+              and back.get("gap_merge_us") == ir0.get("gap_merge_us"),
+              f"读回 {back.get('min_block_us')}/{back.get('gap_merge_us')} vs 原 {ir0.get('min_block_us')}/{ir0.get('gap_merge_us')}")
         code, body, _ = call("PUT", "/api/ir", json.dumps({"min_block_us": 2000, "gap_merge_us": 1500000}))
         back = json.loads(call("GET", "/api/ir")[1])
-        check("PUT 合法值 → 200 且 GET 读回立即生效", code == 200 and back.get("min_block_us") == 2000
-              and back.get("gap_merge_us") == 1500000,
-              f"HTTP {code}；读回 {back.get('min_block_us')}/{back.get('gap_merge_us')}")
+        check("PUT 旧 2 字段 → 200 且新 4 项不被清掉", code == 200 and back.get("min_block_us") == 2000
+              and back.get("gap_merge_us") == 1500000 and back.get("chatter_edges") == 160,
+              f"HTTP {code}；读回 {back.get('min_block_us')}/{back.get('gap_merge_us')}/{back.get('chatter_edges')}")
     finally:
         # 铁律 17：还原用整体原值，不猜；还原后必须读回复核
-        call("PUT", "/api/ir", json.dumps({"min_block_us": ir0["min_block_us"], "gap_merge_us": ir0["gap_merge_us"]}))
+        call("PUT", "/api/ir", json.dumps({k: ir0[k] for k in IR_FIELDS}))
         back = json.loads(call("GET", "/api/ir")[1])
-        check("还原后与原始一致", back.get("min_block_us") == ir0["min_block_us"]
-              and back.get("gap_merge_us") == ir0["gap_merge_us"],
-              f"读回 {back.get('min_block_us')}/{back.get('gap_merge_us')}")
+        check("还原后 6 项与原始一致", all(back.get(k) == ir0.get(k) for k in IR_FIELDS),
+              "读回 " + "/".join(str(back.get(k)) for k in IR_FIELDS))
 
 print("\n⑤c-2 TOF 落体检测（specs/2026-12-02-vl53l0x-tof；只读 + 负例，不改参数、不触发）")
 code, data, _ = call("GET", "/api/tof")

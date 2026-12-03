@@ -58,16 +58,23 @@ public:
     static constexpr const char* kLogTag = "IrPass";
     /// 出厂参数（board_common.h 的宏；串口 irsim 自检与网页「恢复默认」都用它）
     static constexpr IrPassParams kDefaults{IR_MIN_BLOCK_US, IR_GAP_MERGE_US};
+    /// 6 项检测参数的出厂值（网页「恢复默认」/ GET defaults 用）；须与下方常量一致（有 static_assert）
+    static constexpr IrDetectParams kDetectDefaults{};
 
     /// 启动；失败只降级。重复调用无效果（已就绪直接返回 true）。
-    /// @param params 初始参数（调用方从 Settings 读出；这里再过一次 IrParamsCheck，非法则回落板级默认并告警）
-    bool Start(const IrPassParams& params = IrPassParams{});
+    /// @param params 初始 6 项参数（调用方从 Settings 读出；这里再过一次 IrAllParamsCheck，非法则回落出厂并告警）
+    bool Start(const IrDetectParams& params = IrDetectParams{});
     bool ready() const { return ready_.load(); }
 
     /// 运行期改参数（任意线程）：先过校验，失败返回 false 且不改；成功立即生效。
     bool ApplyParams(int64_t min_block_us, int64_t gap_merge_us);
     /// 当前生效参数（线程安全）
     IrPassParams Params() const;
+
+    /// 6 项检测参数（线程安全快照）：计数器 2 项 + 轮询 2 项 + 抖动门限 + 异常时长
+    IrDetectParams DetectParams() const;
+    /// 运行期改 6 项参数：先过 `IrAllParamsCheck`，失败返回 false 且**不改**；成功立即生效（线程安全）。
+    bool ApplyDetectParams(const IrDetectParams& p);
 
     /// 线程安全的状态快照（控制台任务调用）
     IrStatus Status() const;
@@ -119,12 +126,17 @@ private:
     // ⚠ 2026-12-03 之前是"关中断退避 20~200 ms"—— 真机：真实物体边缘同样会让 LM393 在阈值附近振荡，
     //   手扫 10 s、33 个真实遮挡段、计数 0（退避窗口把整段遮挡吞了）。所以抖动时**不能丢事件**，只能换采样方式。
     static constexpr int64_t kStormWindowUs = 10000;
-    static constexpr uint32_t kStormWindowEdges = 150;
-    static constexpr uint64_t kPollPeriodUs = 1000;        // 轮询周期
+    static constexpr uint32_t kStormWindowEdges = 150;     // 出厂值；运行期用 chatter_edges_（网页可改）
+    static constexpr uint64_t kPollPeriodUs = 1000;        // 轮询周期（不开放：改大漏快速落体，改小吃 CPU）
     static constexpr int64_t kClearConfirmUs = 3000;       // 连续高 ≥3 ms 才确认畅通（抖动空隙实测 ≤0.5 ms）
     static constexpr int64_t kQuietExitUs = 20000;         // 连续畅通 ≥20 ms → 退出轮询、回到中断模式
     /// 轮询中这么久没有一次"确认畅通" → 判"输入异常"（真悬浮脚永远不会有 3 ms 高；真物体不会 5 s 不畅通）
     static constexpr int64_t kNoisyPollUs = 5000000;
+    // 出厂值单一来源守卫：kDetectDefaults（IrDetectParams 的默认成员）与上面的常量不许漂移
+    static_assert(kDetectDefaults.min_block_us == IR_MIN_BLOCK_US && kDetectDefaults.gap_merge_us == IR_GAP_MERGE_US &&
+                  kDetectDefaults.clear_confirm_us == kClearConfirmUs && kDetectDefaults.quiet_exit_us == kQuietExitUs &&
+                  kDetectDefaults.chatter_edges == (int64_t)kStormWindowEdges && kDetectDefaults.noisy_poll_us == kNoisyPollUs,
+                  "IrDetectParams 出厂值与 IrSensor 常量不一致（改了一边要同时改另一边）");
     /// 中断模式下边沿率连续 3 秒 ≥ 此值 → 判"输入异常"（告警 + ir 显示）
     static constexpr int64_t kNoisyEdgeRate = 500;
     static_assert(kStormWindowEdges * 1000000 / kStormWindowUs >= 10000,
@@ -136,6 +148,8 @@ private:
     SemaphoreHandle_t mutex_ = nullptr;
     esp_timer_handle_t poll_timer_ = nullptr;   // 1 ms 周期；抖动时启动、quiet 时停止
     IrChatterFilter filter_{kClearConfirmUs, kQuietExitUs};   // 仅在 mutex_ 内访问
+    std::atomic<uint32_t> chatter_edges_{kStormWindowEdges};            // 抖动判定门限（ISR 读）
+    std::atomic<int64_t> noisy_poll_us_{kNoisyPollUs};                  // 输入异常判定时长（PollCb 读）
     bool polling_ = false;                    // 仅在 mutex_ 内访问
     std::atomic<uint32_t> poll_cbs_{0};         // 诊断计数
     std::atomic<uint32_t> poll_exits_{0};

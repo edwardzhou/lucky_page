@@ -48,6 +48,37 @@ IrParamIssue IrParamsCheck(int64_t min_block_us, int64_t gap_merge_us);
 /// 问题的中文说明（接口/页面共用，不回空串）
 const char* IrParamIssueText(IrParamIssue issue);
 
+// ---- 全部检测参数（6 项，specs/2026-12-03-ir-all-params.md）：网页「检测参数」/ PUT /api/ir / 驱动共用 ----
+struct IrDetectParams {
+    int64_t min_block_us = 1000;        ///< 最短有效遮挡（短于此 = 毛刺）
+    int64_t gap_merge_us = 1000000;     ///< 空隙合并窗口
+    int64_t clear_confirm_us = 3000;    ///< 抖动轮询：从首个高样本起连续 ≥ 此值才确认畅通
+    int64_t quiet_exit_us = 20000;      ///< 抖动轮询：连续畅通 ≥ 此值退出轮询、回到中断模式
+    int64_t chatter_edges = 150;        ///< 10 ms 窗口内边沿 ≥ 此值 → 判线路在抖、切轮询（150 = 15 kHz）
+    int64_t noisy_poll_us = 5000000;    ///< 轮询中无一次确认畅通 ≥ 此值 → 判输入异常（noisy）
+};
+constexpr int64_t kIrClearConfirmMinUs = 1000, kIrClearConfirmMaxUs = 50000;
+constexpr int64_t kIrQuietExitMinUs = 5000, kIrQuietExitMaxUs = 1000000;
+constexpr int64_t kIrChatterEdgesMin = 20, kIrChatterEdgesMax = 2000;
+constexpr int64_t kIrNoisyPollMinUs = 1000000, kIrNoisyPollMaxUs = 60000000;
+
+enum class IrAllParamIssue {
+    kOk = 0,
+    kMinBlockRange,     ///< 同 IrParamIssue
+    kGapRange,
+    kClearConfirmRange, ///< clear_confirm_us 不在 [1 ms, 50 ms]
+    kQuietExitRange,    ///< quiet_exit_us 不在 [5 ms, 1 s]
+    kChatterEdgesRange, ///< chatter_edges 不在 [20, 2000]
+    kNoisyPollRange,    ///< noisy_poll_us 不在 [1 s, 60 s]
+    kMinNotLess,        ///< min_block_us ≥ gap_merge_us
+    kClearNotLessGap,   ///< clear_confirm_us ≥ gap_merge_us（否则每个空隙都会结束经过）
+    kQuietNotLessClear, ///< quiet_exit_us < clear_confirm_us（否则永远到不了 quiet）
+};
+/// 6 项参数整体校验：范围先于关系，字段按结构体顺序，返回**首个**问题
+IrAllParamIssue IrAllParamsCheck(const IrDetectParams& p);
+/// 问题的中文说明（不回空串）
+const char* IrAllParamIssueText(IrAllParamIssue issue);
+
 /// 状态的中文说明（串口 `ir` 与 `GET /api/ir` 共用口径，不回空串）
 const char* IrStateName(IrPassState state);
 

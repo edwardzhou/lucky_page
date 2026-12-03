@@ -30,7 +30,7 @@ void IRAM_ATTR IrSensor::Isr(void* arg) {
         self->win_start_us_ = now;
         self->win_edges_ = 0;
     }
-    if (++self->win_edges_ >= kStormWindowEdges) {
+    if (++self->win_edges_ >= self->chatter_edges_.load(std::memory_order_relaxed)) {
         self->win_edges_ = 0;
         self->win_start_us_ = now;
         self->storms_.fetch_add(1, std::memory_order_relaxed);
@@ -77,7 +77,7 @@ bool IrSensor::LevelBlocked() const {
 // ============================================================================
 // 启动 / 回收
 // ============================================================================
-bool IrSensor::Start(const IrPassParams& params) {
+bool IrSensor::Start(const IrDetectParams& params) {
     if (ready_.load()) return true;
 
     // 输入 + 内部上拉：模块是推挽输出时上拉无影响；模块未接/断线时引脚恒为高 = 畅通，
@@ -119,14 +119,17 @@ bool IrSensor::Start(const IrPassParams& params) {
         return false;
     }
     counter_.SetEventCallback([this](const IrPassEvent& ev) { Log(ev); });
-    // 初始参数：Settings 里可能是继承自别的固件/手改的坏值 → 再校验一次，非法回落板级默认
-    if (IrParamsCheck(params.min_block_us, params.gap_merge_us) == IrParamIssue::kOk) {
+    // 初始 6 项参数：Settings 里可能是继承自别的固件/手改的坏值 → 整体校验，非法回落出厂并告警
+    chatter_edges_.store(kStormWindowEdges, std::memory_order_relaxed);
+    noisy_poll_us_.store(kNoisyPollUs, std::memory_order_relaxed);
+    filter_.SetParams(kClearConfirmUs, kQuietExitUs);
+    if (IrAllParamsCheck(params) == IrAllParamIssue::kOk) {
         counter_.SetParams(params.min_block_us, params.gap_merge_us);
-    } else if (params.min_block_us != counter_.min_block_us() ||
-               params.gap_merge_us != counter_.gap_merge_us()) {
-        ESP_LOGW(TAG, "保存的红外参数非法（最短遮挡 %lld µs / 窗口 %lld µs：%s），回落板级默认",
-                 (long long)params.min_block_us, (long long)params.gap_merge_us,
-                 IrParamIssueText(IrParamsCheck(params.min_block_us, params.gap_merge_us)));
+        filter_.SetParams(params.clear_confirm_us, params.quiet_exit_us);
+        chatter_edges_.store((uint32_t)params.chatter_edges, std::memory_order_relaxed);
+        noisy_poll_us_.store(params.noisy_poll_us, std::memory_order_relaxed);
+    } else {
+        ESP_LOGW(TAG, "保存的红外参数非法（%s），回落出厂值", IrAllParamIssueText(IrAllParamsCheck(params)));
     }
 
     // 先起任务再挂中断：队列里的事件永远有消费者
@@ -211,7 +214,7 @@ void IrSensor::PollCb(void* arg) {
         }
         out = self->filter_.OnSample(self->LevelBlocked(), now);
         // 输入异常判定：轮询中 5 s 没有一次"确认畅通"（真悬浮脚永远不会有 3 ms 高）
-        const bool noisy = (now - self->filter_.last_clear_us()) >= kNoisyPollUs;
+        const bool noisy = (now - self->filter_.last_clear_us()) >= self->noisy_poll_us_.load(std::memory_order_relaxed);
         xSemaphoreGive(self->mutex_);
         if (noisy && !self->noisy_.load()) {
             self->noisy_.store(true);
@@ -452,6 +455,36 @@ bool IrSensor::ApplyParams(int64_t min_block_us, int64_t gap_merge_us) {
                  (long long)min_block_us, (long long)(gap_merge_us / 1000));
     }
     return ok;
+}
+
+IrDetectParams IrSensor::DetectParams() const {
+    IrDetectParams p;
+    if (mutex_ == nullptr) return p;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    p.min_block_us = counter_.min_block_us();
+    p.gap_merge_us = counter_.gap_merge_us();
+    p.clear_confirm_us = filter_.clear_confirm_us();
+    p.quiet_exit_us = filter_.quiet_us();
+    xSemaphoreGive(mutex_);
+    p.chatter_edges = chatter_edges_.load();
+    p.noisy_poll_us = noisy_poll_us_.load();
+    return p;
+}
+
+bool IrSensor::ApplyDetectParams(const IrDetectParams& p) {
+    const IrAllParamIssue issue = IrAllParamsCheck(p);
+    if (issue != IrAllParamIssue::kOk || mutex_ == nullptr) return false;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    (void)counter_.SetParams(p.min_block_us, p.gap_merge_us);   // 已整体校验，这里必成功
+    filter_.SetParams(p.clear_confirm_us, p.quiet_exit_us);
+    xSemaphoreGive(mutex_);
+    chatter_edges_.store((uint32_t)p.chatter_edges, std::memory_order_relaxed);
+    noisy_poll_us_.store(p.noisy_poll_us, std::memory_order_relaxed);
+    ESP_LOGI(TAG, "红外参数已更新：最短遮挡 %lld µs，合并窗口 %lld ms，畅通确认 %lld µs，退出安静 %lld µs，"
+                  "抖动门限 %lld 沿/10 ms，异常判定 %lld s",
+             (long long)p.min_block_us, (long long)(p.gap_merge_us / 1000), (long long)p.clear_confirm_us,
+             (long long)p.quiet_exit_us, (long long)p.chatter_edges, (long long)(p.noisy_poll_us / 1000000));
+    return true;
 }
 
 IrPassParams IrSensor::Params() const {

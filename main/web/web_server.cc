@@ -1559,12 +1559,39 @@ esp_err_t WebServer::IrGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(root, "blocked_level", st.blocked_level);
     cJSON_AddNumberToObject(root, "min_block_us", (double)st.min_block_us);
     cJSON_AddNumberToObject(root, "gap_merge_us", (double)st.gap_merge_us);
+    // 2026-12-03：6 项检测参数（specs/2026-12-03-ir-all-params.md）。优先驱动里实际生效的，其次 Settings（模块未就绪时）
+    const IrDetectParams cur = ir ? ir->DetectParams() : IrDetectParams{
+        Settings::GetInstance().ir_min_block_us(), Settings::GetInstance().ir_gap_merge_us(),
+        Settings::GetInstance().ir_clear_confirm_us(), Settings::GetInstance().ir_quiet_exit_us(),
+        Settings::GetInstance().ir_chatter_edges(), Settings::GetInstance().ir_noisy_poll_us()};
+    cJSON_AddNumberToObject(root, "clear_confirm_us", (double)cur.clear_confirm_us);
+    cJSON_AddNumberToObject(root, "quiet_exit_us", (double)cur.quiet_exit_us);
+    cJSON_AddNumberToObject(root, "chatter_edges", (double)cur.chatter_edges);
+    cJSON_AddNumberToObject(root, "noisy_poll_us", (double)cur.noisy_poll_us);
     cJSON* defs = cJSON_AddObjectToObject(root, "defaults");
-    cJSON_AddNumberToObject(defs, "min_block_us", (double)IrSensor::kDefaults.min_block_us);
-    cJSON_AddNumberToObject(defs, "gap_merge_us", (double)IrSensor::kDefaults.gap_merge_us);
+    cJSON_AddNumberToObject(defs, "min_block_us", (double)IrSensor::kDetectDefaults.min_block_us);
+    cJSON_AddNumberToObject(defs, "gap_merge_us", (double)IrSensor::kDetectDefaults.gap_merge_us);
+    cJSON_AddNumberToObject(defs, "clear_confirm_us", (double)IrSensor::kDetectDefaults.clear_confirm_us);
+    cJSON_AddNumberToObject(defs, "quiet_exit_us", (double)IrSensor::kDetectDefaults.quiet_exit_us);
+    cJSON_AddNumberToObject(defs, "chatter_edges", (double)IrSensor::kDetectDefaults.chatter_edges);
+    cJSON_AddNumberToObject(defs, "noisy_poll_us", (double)IrSensor::kDetectDefaults.noisy_poll_us);
     cJSON_AddNumberToObject(root, "min_block_max_us", (double)kIrMinBlockMaxUs);
     cJSON_AddNumberToObject(root, "gap_merge_min_us", (double)kIrGapMergeMinUs);
     cJSON_AddNumberToObject(root, "gap_merge_max_us", (double)kIrGapMergeMaxUs);
+    // 范围对象（与 /api/tof 同形）：<字段>_min / <字段>_max
+    cJSON* range = cJSON_AddObjectToObject(root, "range");
+    cJSON_AddNumberToObject(range, "min_block_us_min", (double)kIrMinBlockMinUs);
+    cJSON_AddNumberToObject(range, "min_block_us_max", (double)kIrMinBlockMaxUs);
+    cJSON_AddNumberToObject(range, "gap_merge_us_min", (double)kIrGapMergeMinUs);
+    cJSON_AddNumberToObject(range, "gap_merge_us_max", (double)kIrGapMergeMaxUs);
+    cJSON_AddNumberToObject(range, "clear_confirm_us_min", (double)kIrClearConfirmMinUs);
+    cJSON_AddNumberToObject(range, "clear_confirm_us_max", (double)kIrClearConfirmMaxUs);
+    cJSON_AddNumberToObject(range, "quiet_exit_us_min", (double)kIrQuietExitMinUs);
+    cJSON_AddNumberToObject(range, "quiet_exit_us_max", (double)kIrQuietExitMaxUs);
+    cJSON_AddNumberToObject(range, "chatter_edges_min", (double)kIrChatterEdgesMin);
+    cJSON_AddNumberToObject(range, "chatter_edges_max", (double)kIrChatterEdgesMax);
+    cJSON_AddNumberToObject(range, "noisy_poll_us_min", (double)kIrNoisyPollMinUs);
+    cJSON_AddNumberToObject(range, "noisy_poll_us_max", (double)kIrNoisyPollMaxUs);
 
     cJSON* s = cJSON_AddObjectToObject(root, "status");
     cJSON_AddNumberToObject(s, "count", (double)p.count);
@@ -1588,47 +1615,69 @@ esp_err_t WebServer::IrGetHandler(httpd_req_t* req) {
     return SendJson(req, JsonDump(root));
 }
 
-// PUT /api/ir —— {"min_block_us"?, "gap_merge_us"?}（整数，微秒；缺省项沿用当前值）
-// 纯函数校验在 HTTP 任务内（失败 400 且不落库）；通过才进主线程写 Settings + SaveSync，再立即生效。
+// PUT /api/ir —— 六字段可选（整数；时长 µs、边沿数个），至少一个；缺省项沿用当前值。
+// 整体校验 IrAllParamsCheck 在 HTTP 任务内（失败 400 且不落库）；通过才进主线程写 Settings + SaveSync，再立即生效。
 esp_err_t WebServer::IrPutHandler(httpd_req_t* req) {
     const std::string body = ReadBody(req);
     cJSON* root = cJSON_Parse(body.empty() ? "{}" : body.c_str());
     if (root == nullptr) return SendError(req, "JSON 解析失败");
-    cJSON* jm = cJSON_GetObjectItem(root, "min_block_us");
-    cJSON* jg = cJSON_GetObjectItem(root, "gap_merge_us");
     auto is_int = [](cJSON* j) {
         return cJSON_IsNumber(j) && j->valuedouble == static_cast<double>(static_cast<int64_t>(j->valuedouble));
     };
-    if ((jm != nullptr && !is_int(jm)) || (jg != nullptr && !is_int(jg))) {
+    struct Field { const char* name; int64_t IrDetectParams::*member; };
+    static constexpr Field kFields[] = {
+        {"min_block_us", &IrDetectParams::min_block_us},   {"gap_merge_us", &IrDetectParams::gap_merge_us},
+        {"clear_confirm_us", &IrDetectParams::clear_confirm_us}, {"quiet_exit_us", &IrDetectParams::quiet_exit_us},
+        {"chatter_edges", &IrDetectParams::chatter_edges}, {"noisy_poll_us", &IrDetectParams::noisy_poll_us},
+    };
+    IrDetectParams next;          // 缺省项沿用当前值：优先驱动里实际生效的，其次 Settings（模块未就绪时）
+    bool any = false, bad_type = false;
+    cJSON* seen[6] = {};
+    for (size_t i = 0; i < 6; ++i) {
+        cJSON* j = cJSON_GetObjectItem(root, kFields[i].name);
+        seen[i] = j;
+        if (j == nullptr) continue;
+        if (!is_int(j)) { bad_type = true; break; }
+        any = true;
+    }
+    if (bad_type) {
         cJSON_Delete(root);
-        return SendError(req, "min_block_us / gap_merge_us 必须是整数（微秒）");
+        return SendError(req, "参数必须是整数（时长为微秒，chatter_edges 为 10 ms 窗口内边沿数）");
     }
-    if (jm == nullptr && jg == nullptr) {
+    if (!any) {
         cJSON_Delete(root);
-        return SendError(req, "需要 min_block_us 或 gap_merge_us（整数，微秒）");
+        return SendError(req, "需要 min_block_us / gap_merge_us / clear_confirm_us / quiet_exit_us / chatter_edges / noisy_poll_us 之一");
     }
-    // 缺省项沿用当前值：优先驱动里实际生效的，其次 Settings（模块未就绪时）
-    const auto& settings = Settings::GetInstance();
-    int64_t cur_min = settings.ir_min_block_us(), cur_gap = settings.ir_gap_merge_us();
-    if (const IrSensor* ir = Application::GetInstance().ir_sensor(); ir != nullptr && ir->ready()) {
-        const IrPassParams cur = ir->Params();
-        cur_min = cur.min_block_us;
-        cur_gap = cur.gap_merge_us;
+    {
+        const IrSensor* ir = Application::GetInstance().ir_sensor();
+        next = (ir != nullptr && ir->ready()) ? ir->DetectParams()
+                                              : IrDetectParams{Settings::GetInstance().ir_min_block_us(),
+                                                               Settings::GetInstance().ir_gap_merge_us(),
+                                                               Settings::GetInstance().ir_clear_confirm_us(),
+                                                               Settings::GetInstance().ir_quiet_exit_us(),
+                                                               Settings::GetInstance().ir_chatter_edges(),
+                                                               Settings::GetInstance().ir_noisy_poll_us()};
     }
-    const int64_t min = jm ? static_cast<int64_t>(jm->valuedouble) : cur_min;
-    const int64_t gap = jg ? static_cast<int64_t>(jg->valuedouble) : cur_gap;
+    for (size_t i = 0; i < 6; ++i) {
+        if (seen[i] != nullptr) next.*(kFields[i].member) = static_cast<int64_t>(seen[i]->valuedouble);
+    }
     cJSON_Delete(root);
-    const IrParamIssue issue = IrParamsCheck(min, gap);
-    if (issue != IrParamIssue::kOk) return SendError(req, IrParamIssueText(issue), 400);
+    const IrAllParamIssue issue = IrAllParamsCheck(next);
+    if (issue != IrAllParamIssue::kOk) return SendError(req, IrAllParamIssueText(issue), 400);
 
     struct Ctx {
         bool ok = false;
     };
     auto ctx = std::make_shared<Ctx>();
-    MainSync([ctx, min, gap]() -> std::string {
+    const IrDetectParams saved = next;
+    MainSync([ctx, saved]() -> std::string {
         auto& s = Settings::GetInstance();
-        s.set_ir_min_block_us(static_cast<int>(min));
-        s.set_ir_gap_merge_us(static_cast<int>(gap));
+        s.set_ir_min_block_us(static_cast<int>(saved.min_block_us));
+        s.set_ir_gap_merge_us(static_cast<int>(saved.gap_merge_us));
+        s.set_ir_clear_confirm_us(static_cast<int>(saved.clear_confirm_us));
+        s.set_ir_quiet_exit_us(static_cast<int>(saved.quiet_exit_us));
+        s.set_ir_chatter_edges(static_cast<int>(saved.chatter_edges));
+        s.set_ir_noisy_poll_us(static_cast<int>(saved.noisy_poll_us));
         ctx->ok = s.SaveSync();
         return "ok";
     });
@@ -1636,12 +1685,16 @@ esp_err_t WebServer::IrPutHandler(httpd_req_t* req) {
     if (!ctx->ok) return SendError(req, "写入 NVS 失败：参数未保存", 500);
     bool applied = false;
     if (IrSensor* ir = Application::GetInstance().ir_sensor(); ir != nullptr && ir->ready()) {
-        applied = ir->ApplyParams(min, gap);   // 线程安全；任务下一次算到期即用新窗口
+        applied = ir->ApplyDetectParams(next);   // 线程安全；整体已校验，这里必成功
     }
     cJSON* out = cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "ok", true);
-    cJSON_AddNumberToObject(out, "min_block_us", (double)min);
-    cJSON_AddNumberToObject(out, "gap_merge_us", (double)gap);
+    cJSON_AddNumberToObject(out, "min_block_us", (double)next.min_block_us);
+    cJSON_AddNumberToObject(out, "gap_merge_us", (double)next.gap_merge_us);
+    cJSON_AddNumberToObject(out, "clear_confirm_us", (double)next.clear_confirm_us);
+    cJSON_AddNumberToObject(out, "quiet_exit_us", (double)next.quiet_exit_us);
+    cJSON_AddNumberToObject(out, "chatter_edges", (double)next.chatter_edges);
+    cJSON_AddNumberToObject(out, "noisy_poll_us", (double)next.noisy_poll_us);
     cJSON_AddBoolToObject(out, "applied", applied);   // false = 模块未就绪，仅保存，下次启动生效
     return SendJson(req, JsonDump(out));
 }

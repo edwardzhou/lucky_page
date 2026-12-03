@@ -1436,11 +1436,17 @@ static void CmdIr(const char* arg) {
     printf("红外避障: GPIO%d 遮挡=%s  最短有效遮挡 %lld µs  空隙合并窗口 %lld ms", (int)IR_OBSTACLE_GPIO,
            IR_OBSTACLE_BLOCKED_LEVEL == 0 ? "低电平" : "高电平", (long long)st.min_block_us,
            (long long)(st.gap_merge_us / 1000));
-    if (st.min_block_us != IR_MIN_BLOCK_US || st.gap_merge_us != IR_GAP_MERGE_US) {
-        printf("（已自定义；出厂 %d µs / %d ms，网页「红外计数」或 PUT /api/ir 可改）", (int)IR_MIN_BLOCK_US,
-               (int)(IR_GAP_MERGE_US / 1000));
+    const IrDetectParams dp = ir->DetectParams();
+    if (IrAllParamsCheck(dp) != IrAllParamIssue::kOk || dp.min_block_us != IR_MIN_BLOCK_US ||
+        dp.gap_merge_us != IR_GAP_MERGE_US) {
+        printf("（已自定义；网页「红外计数」或 PUT /api/ir 可改）");
     }
     printf("\n");
+    printf("  轮询畅通确认 %lld µs  退出安静 %lld µs  抖动判定 ≥%lld 沿/10 ms  输入异常判定 %lld s（出厂 %lld / %lld / %d / %d）\n",
+           (long long)dp.clear_confirm_us, (long long)dp.quiet_exit_us, (long long)dp.chatter_edges,
+           (long long)(dp.noisy_poll_us / 1000000), (long long)IrSensor::kDetectDefaults.clear_confirm_us,
+           (long long)IrSensor::kDetectDefaults.quiet_exit_us, (int)IrSensor::kDetectDefaults.chatter_edges,
+           (int)(IrSensor::kDetectDefaults.noisy_poll_us / 1000000));
     printf("  当前电平=%d（%s）  状态=%s  任务栈余量=%u B\n", st.raw_level,
            st.raw_level == IR_OBSTACLE_BLOCKED_LEVEL ? "遮挡中" : "畅通", IrStateName(p.state),
            st.stack_high_water);

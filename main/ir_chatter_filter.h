@@ -26,6 +26,15 @@ public:
         : clear_confirm_us_(clear_confirm_us < 0 ? 0 : clear_confirm_us),
           quiet_us_(quiet_us < 0 ? 0 : quiet_us) {}
 
+    /// 运行期改参数（网页「检测参数」）；不重置当前状态，下一样本起按新时长判定。
+    /// 调用方负责先过 IrAllParamsCheck（clear ≤ quiet）；这里只做负数兜底。
+    void SetParams(int64_t clear_confirm_us, int64_t quiet_us) {
+        clear_confirm_us_ = clear_confirm_us < 0 ? 0 : clear_confirm_us;
+        quiet_us_ = quiet_us < 0 ? 0 : quiet_us;
+    }
+    int64_t clear_confirm_us() const { return clear_confirm_us_; }
+    int64_t quiet_us() const { return quiet_us_; }
+
     /// 进入轮询时调用：线路按"畅通"起步，`last_clear_us()` = now。
     void Reset(int64_t now_us) {
         blocked_ = false;
@@ -42,8 +51,8 @@ public:
     int64_t last_clear_us() const { return last_clear_us_; }
 
 private:
-    const int64_t clear_confirm_us_;
-    const int64_t quiet_us_;
+    int64_t clear_confirm_us_;
+    int64_t quiet_us_;
     bool blocked_ = false;
     int64_t high_since_us_ = -1;   ///< 连续高电平的首个样本时刻（-1 = 当前不在高段）
     int64_t last_clear_us_ = 0;

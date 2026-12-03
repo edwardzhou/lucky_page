@@ -115,6 +115,50 @@ def main():
             const on=el.classList.contains('hit');return on}""")
         check("tof 触发图标可进入高亮态（.hit）", flashed)
 
+        print("\n== 红外计数页（ir.html，设计 specs/2026-12-03-ir-all-params.md）==")
+        # 6 项检测参数：回填 = 设备值；关系校验文案与固件同口径；UI 保存 → 接口读回；最后整体还原
+        _, ir0 = api("/api/ir")
+        ir = page_objs["ir"]
+        IR_INPUTS = [("minBlock", "min_block_us", 1000.0), ("gapMerge", "gap_merge_us", 1000.0),
+                     ("clearConfirm", "clear_confirm_us", 1000.0), ("quietExit", "quiet_exit_us", 1000.0),
+                     ("chatterEdges", "chatter_edges", 1.0), ("noisyPoll", "noisy_poll_us", 1000000.0)]
+        def ir_filled():
+            out = []
+            for el, key, div in IR_INPUTS:
+                try:
+                    out.append(abs(float(ir.input_value("#" + el)) - float(ir0.get(key, 0)) / div) < 1e-6)
+                except Exception:
+                    out.append(False)
+            return all(out)
+        check("ir 6 个参数框回填 = 设备值", ir_filled(),
+              str({el: ir.input_value("#" + el) for el, _, _ in IR_INPUTS}))
+        check("ir 状态卡含「当前模式」行", ir.inner_text("#modeV").strip() not in ("", "—"),
+              f"modeV={ir.inner_text('#modeV')!r}")
+        try:
+            # 关系负例：退出安静 < 畅通确认 → 页面拦截（不发 PUT），设备值不变
+            ir.fill("#clearConfirm", "8"); ir.fill("#quietExit", "5")   # 都在范围内，只违反关系（范围先于关系）
+            ir.click("#saveBtn"); ir.wait_for_timeout(400)
+            msg = ir.inner_text("#paramMsg")
+            _, ir_now = api("/api/ir")
+            check("ir 页面拦截「退出安静 < 畅通确认」且提示与固件同口径", "不小于" in msg, f"paramMsg={msg!r}")
+            check("ir 页面拦截后设备参数未变", ir_now.get("clear_confirm_us") == ir0.get("clear_confirm_us")
+                  and ir_now.get("quiet_exit_us") == ir0.get("quiet_exit_us"))
+            # 正例：先把关系负例的输入改回合法，再改抖动边沿数 → 保存 → 接口读回；chip 变「已自定义」
+            ir.fill("#clearConfirm", str(float(ir0.get("clear_confirm_us", 3000)) / 1000))
+            ir.fill("#quietExit", str(float(ir0.get("quiet_exit_us", 20000)) / 1000))
+            ir.fill("#chatterEdges", str(int(ir0.get("chatter_edges", 150)) + 10))
+            ir.click("#saveBtn"); ir.wait_for_timeout(1500)
+            _, ir_now = api("/api/ir")
+            check("ir UI 保存 → 接口读回生效", ir_now.get("chatter_edges") == int(ir0.get("chatter_edges", 150)) + 10,
+                  f"读回 {ir_now.get('chatter_edges')}")
+            check("ir 参数 chip 变「已自定义」", "已自定义" in ir.inner_text("#paramChip"), ir.inner_text("#paramChip"))
+        finally:
+            api("/api/ir", "PUT", {k: ir0[k] for k in ("min_block_us", "gap_merge_us", "clear_confirm_us",
+                                                        "quiet_exit_us", "chatter_edges", "noisy_poll_us") if k in ir0})
+            _, ir_back = api("/api/ir")
+            check("ir 还原后 6 项与原始一致", all(ir_back.get(k) == ir0.get(k) for k in
+                  ("min_block_us", "gap_merge_us", "clear_confirm_us", "quiet_exit_us", "chatter_edges", "noisy_poll_us")))
+
         print("\n== WiFi 连接流程（设计 specs/2026-12-02-wifi-connect-ux.md）==")
         wf = page_objs["wifi"]
         # 清单行不得再带密码框（R2）；密码弹窗与显示开关存在（R3/R4）；扫描动画容器存在（R1）
