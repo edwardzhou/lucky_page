@@ -502,34 +502,7 @@ void RunIntTest(int duration_ms) {
     }
     (void)gpio_intr_enable(pin);
     printf("② 已装下降沿中断（GPIO_INTR_NEGEDGE）\n");
-
-    // ②b 先自测 ESP32 这一侧（与模块无关）：G38 是开漏输入，INT 也是开漏 ——
-    //    把 G38 临时当**开漏输出**自拉几个下降沿，验证「引脚 → GPIO 矩阵 → ISR」整条路是通的。
-    //    模块 INT 同为开漏，推低不会与它打架（两边都拉低），推高只是释放。
-    gpio_config_t od = {};
-    od.pin_bit_mask = 1ULL << TOF_INT_GPIO;
-    od.mode = GPIO_MODE_INPUT_OUTPUT_OD;   // 输出同时保留输入（否则读不到自己拉的电平、也收不到中断）
-    od.pull_up_en = GPIO_PULLUP_ENABLE;
-    od.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    od.intr_type = GPIO_INTR_DISABLE;
-    (void)gpio_config(&od);
-    (void)gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);   // gpio_config 会把中断关掉，这里重新开
-    (void)gpio_intr_enable(pin);
-    const uint32_t self0 = s_int_edges.load();
-    for (int i = 0; i < 5; ++i) {
-        (void)gpio_set_level(pin, 0);
-        esp_rom_delay_us(3000);
-        (void)gpio_set_level(pin, 1);
-        esp_rom_delay_us(3000);
-    }
-    const int self_edges = static_cast<int>(s_int_edges.load() - self0);
-    printf("②b ESP32 侧自测（开漏自拉 5 个下降沿）：ISR 收到 %d 个 → %s\n", self_edges,
-           self_edges >= 4 ? "✅ 引脚 + ISR 通路正常（问题只可能在模块/接线上）"
-                           : "⚠ ISR 没收到（GPIO 矩阵/中断服务异常，不是模块问题）");
-    // 还原成输入 + 重新开下降沿中断
-    (void)gpio_config(&io);
-    (void)gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);
-
+    int self_edges = -1;   // ESP32 侧自测收到的边沿数（-1 = 没做）
     // ③ 设备句柄（总线上已有驱动建好的总线；诊断只加/删设备）
     i2c_master_dev_handle_t dev = nullptr;
     if (tof_i2c::AddDevice(TOF_I2C_ADDR, TOF_I2C_HZ, &dev) != ESP_OK) {
@@ -547,6 +520,13 @@ void RunIntTest(int duration_ms) {
     printf("③ 芯片：0x00(模式)=0x%02X 0x0A(中断配置)=0x%02X 0x13(中断状态)=0x%02X\n",
            static_cast<unsigned>(mode), static_cast<unsigned>(irq_cfg), static_cast<unsigned>(int_status));
     printf("   （NEW_MEASURE_READY 时 0x0A 低 3 位应为 0x04；0x13 低 3 位非 0 = 有数据就绪）\n");
+
+
+    const auto clear_int = [dev]() {
+        (void)RawWrite(dev, 0x0B, 0x01);
+        (void)RawWrite(dev, 0x0B, 0x00);
+    };
+    clear_int();   // 先清一次：模块有数据未清时 INT 是常低，自测拉不出下降沿
 
     // ④ 保证芯片在连续测距：若是上电默认状态（驱动没初始化成功过）先走最小初始化链；
     //    已配置过就先清中断等一次就绪；等不到再主动启动连续测距。
@@ -584,10 +564,6 @@ void RunIntTest(int duration_ms) {
         }
     }
 
-    const auto clear_int = [dev]() {
-        (void)RawWrite(dev, 0x0B, 0x01);
-        (void)RawWrite(dev, 0x0B, 0x00);
-    };
     bool started_here = false;
     clear_int();
     bool ready_now = false;
@@ -656,8 +632,57 @@ void RunIntTest(int duration_ms) {
     printf("   INT 采样低电平比例 %d/%d；边沿间隔 %d 段：最小 %d ms / 平均 %.1f ms / 最大 %d ms → 约 %.1f Hz\n",
            level_low, level_n, n_int, min_ms, avg_ms, max_ms, hz);
 
+    // ②b ESP32 侧自测（放在模块实测之后：自测必须让模块先把 INT 释放成高，否则拉不出下降沿）
+    //    G38 是开漏输入，模块 INT 也是开漏 —— 把 G38 临时当开漏输出自拉 5 个下降沿，
+    //    验证「引脚 → GPIO 矩阵 → ISR」整条路。模块 INT 同为开漏，推低不会与它打架。
+    (void)RawWrite(dev, 0x00, 0x00);   // 先停测距，否则模块每 ~20 ms 又把 INT 拉低
+    clear_int();
+    for (int i = 0; i < 100 && gpio_get_level(pin) == 0; ++i) esp_rom_delay_us(1000);
+    const bool line_high = gpio_get_level(pin) != 0;
+    if (!line_high) {
+        printf("②b ESP32 侧自测：跳过（模块仍把 INT 拉在低电平，无法自拉自测）\n");
+    } else {
+        gpio_config_t od = {};
+        od.pin_bit_mask = 1ULL << TOF_INT_GPIO;
+        od.mode = GPIO_MODE_INPUT_OUTPUT_OD;   // 输出同时保留输入（否则读不到自己拉的电平、也收不到中断）
+        od.pull_up_en = GPIO_PULLUP_ENABLE;
+        od.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        od.intr_type = GPIO_INTR_DISABLE;
+        (void)gpio_config(&od);
+        (void)gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);   // gpio_config 会把中断关掉，这里重新开
+        (void)gpio_intr_enable(pin);
+        const uint32_t self0 = s_int_edges.load();
+        for (int i = 0; i < 5; ++i) {
+            (void)gpio_set_level(pin, 0);
+            esp_rom_delay_us(3000);
+            (void)gpio_set_level(pin, 1);
+            esp_rom_delay_us(3000);
+        }
+        self_edges = static_cast<int>(s_int_edges.load() - self0);
+        printf("②b ESP32 侧自测（开漏自拉 5 个下降沿）：ISR 收到 %d 个 → %s\n", self_edges,
+               self_edges >= 3 ? "✅ 引脚 + ISR 通路正常" : "⚠ 边沿太少（GPIO 矩阵/中断服务异常）");
+        // 还原成输入 + 重新开中断
+        (void)gpio_config(&io);
+        (void)gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);
+        (void)gpio_intr_enable(pin);
+    }
+    (void)RawWrite(dev, 0x00, 0x01);   // 恢复连续测距（驱动 DiagEnd 后继续轮询）
+    esp_rom_delay_us(30000);
     // ⑥ 结论
     printf("==== 结论 ====\n");
+    if (edges >= 3) {
+        // 模块实测已经证明整条通路（ISR 收到的是模块的真实中断沿），自测反而常被模块占线干扰
+        printf("· ESP32 侧（G%d + ISR）：✅ 已由模块实测证明（ISR 真收到 %u 个模块中断沿；开漏自测 %s）\n",
+               static_cast<int>(TOF_INT_GPIO), static_cast<unsigned>(edges),
+               self_edges < 0 ? "因模块占线跳过" : "受模块占线影响，仅供参考");
+    } else if (self_edges >= 0) {
+        printf("· ESP32 侧（G%d + ISR）：%s（开漏自拉 5 个下降沿，ISR 收到 %d 个；模块侧没测到数据）\n",
+               static_cast<int>(TOF_INT_GPIO), self_edges >= 3 ? "✅ 引脚与中断服务通路正常" : "⚠ 异常（中断收不到）",
+               self_edges);
+    } else {
+        printf("· ESP32 侧（G%d + ISR）：本次无法判定（模块占着 INT 低、且模块侧也没数据）\n",
+               static_cast<int>(TOF_INT_GPIO));
+    }
     if (edges >= 3 && frames >= 3 && edges * 2 >= frames && frames * 2 >= edges) {
         printf("· GPIO%d 中断通路：✅ 正常 —— 收到 %u 个下降沿，与清掉的 %u 帧匹配（≈%.1f Hz），"
                "说明模块 INT 真的送到了 G%d\n",

@@ -85,6 +85,7 @@ enum class TofCmdKind : uint8_t {
     kResetCount,        ///< 计数清零
     kSetStream,         ///< 流式日志开关
     kStopRangeTest,     ///< 自检：主动停止测距
+    kRestart,           ///< 立即重启传感器（XSHUT + 原地重初始化；页面「重启传感器」按钮投递）
 };
 
 struct TofCmd {

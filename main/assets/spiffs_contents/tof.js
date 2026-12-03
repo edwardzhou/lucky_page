@@ -59,7 +59,7 @@
     $('winLabel').textContent=num(d&&d.near_mm)+' ~ '+num(d&&d.threshold_mm)+' mm';
     const valid=!!s.last_valid,mm=num(s.last_mm);
     const dv=$('distV');
-    if(!ready){dv.textContent='—';dv.className='tof-dist no-target';$('distSub').textContent=(d&&d.degraded)?'传感器已停止（自动复位已关闭，串口 tof restart 可重启）':'传感器未就绪'}
+    if(!ready){dv.textContent='—';dv.className='tof-dist no-target';$('distSub').textContent=((d&&d.degraded)?'传感器已中断，':'传感器未就绪，')+'正在自动重试（点「重启传感器」可立即重试）'}
     else if(stalled){dv.textContent='停滞';dv.className='tof-dist no-target';$('distSub').textContent='已 '+(ageMs/1000).toFixed(1)+' 秒没有新帧，正在自动恢复（原地重新初始化）'}
     // 没探测到物体 = 0（用户要求）：固件对无效帧已把 last_mm 置 0，这里按 last_valid 切灰色样式
     else if(!valid){dv.textContent='0 mm';dv.className='tof-dist no-target';$('distSub').textContent='未探测到物体 · 回波 '+(num(s.last_sig_mcps)).toFixed(2)+' Mcps · 环境 '+(num(s.last_amb_mcps)).toFixed(2)+' Mcps · SPAD '+num(s.last_spads)}
@@ -74,6 +74,7 @@
     const hex=n=>num(n).toString(16).toUpperCase().padStart(2,'0');
     $('pinV').textContent=('SDA G'+num(d&&d.sda)+' / SCL G'+num(d&&d.scl)+' / INT G'+num(d&&d.pin_int))+(ready&&num(d&&d.model_id)?' · 0x'+hex(d.model_id)+' rev '+num(d&&d.rev_major)+'.'+num(d&&d.rev_minor):'');
     $('resetBtn').disabled=!ready||S.busy;
+  $('restartBtn').disabled=S.busy;
     // 触发检测：计数递增
     if(ready&&S.lastCount>=0&&num(s.count)>S.lastCount){flashHit()}
     if(ready)S.lastCount=num(s.count);
@@ -131,6 +132,14 @@
     if(!await L.confirm('计数清零','将 TOF 计数与统计清零（不影响参数），确定？','清零'))return;
     try{await L.api('/api/tof/reset','POST',{});S.lastCount=-1;toast('计数已清零');await load()}
     catch(e){showMsg('pageMsg','err',e.message)}
+  };
+  $('restartBtn').onclick=async()=>{
+    if(S.busy)return;
+    if(!await L.confirm('重启传感器','将硬复位 TOF 芯片并重新初始化（约 1~3 秒，期间距离显示短暂中断），确定？','重启'))return;
+    $('restartBtn').disabled=true;
+    try{await L.api('/api/tof/restart','POST',{});toast('已提交重启，约 2 秒后刷新状态');setTimeout(()=>load(),2200)}
+    catch(e){showMsg('pageMsg','err',e.message)}
+    finally{$('restartBtn').disabled=false}
   };
   $('refreshBtn').onclick=()=>load();
   ['near','far','confirm','cool','gap','sig','trig'].forEach(id=>$(id).addEventListener('input',()=>{S.dirty=true;hideMsg('paramMsg')}));

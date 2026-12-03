@@ -1889,6 +1889,18 @@ esp_err_t WebServer::TofResetHandler(httpd_req_t* req) {
     return SendJson(req, "{\"ok\":true,\"status\":\"reset\"}");
 }
 
+// POST /api/tof/restart —— 立即重启传感器（XSHUT 硬复位 + 原地重初始化）。
+// 与传感器解耦：只把命令投进队列就返回，不等初始化完成（页面约 2 s 后再拉状态）。
+esp_err_t WebServer::TofRestartHandler(httpd_req_t* req) {
+    TofSensor* tof = Application::GetInstance().tof_sensor();
+    TofCmd cmd;
+    cmd.kind = static_cast<uint8_t>(TofCmdKind::kRestart);
+    if (tof == nullptr || !tof->PostCommand(cmd)) {
+        return SendError(req, "TOF 忙（命令队列满），稍后重试", 503);
+    }
+    return SendJson(req, "{\"ok\":true,\"status\":\"restarting\"}");
+}
+
 esp_err_t WebServer::WifiDeleteHandler(httpd_req_t* req) {
     // 语义（fail-safe）：body {"index":n} 删除单个；body {"all":true} 才清空全部。
     // 空 body / 无 index 一律**不做任何删除** —— 避免一次误请求把网络配置清光
@@ -2235,6 +2247,7 @@ bool WebServer::Start() {
         {"/api/tof", HTTP_GET, TofGetHandler, nullptr},
         {"/api/tof", HTTP_PUT, TofPutHandler, nullptr},
         {"/api/tof/reset", HTTP_POST, TofResetHandler, nullptr},
+        {"/api/tof/restart", HTTP_POST, TofRestartHandler, nullptr},
         {"/api/prizes", HTTP_GET, PrizesGetHandler, nullptr},
         {"/api/prizes", HTTP_PUT, PrizesPutHandler, nullptr},
         {"/api/prizes/reset-stock", HTTP_POST, PrizesResetStockHandler, nullptr},

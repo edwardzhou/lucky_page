@@ -472,6 +472,9 @@ void TofSensor::TaskLoop() {
                     case TofCmdKind::kStopRangeTest:
                         (void)StopRangingForTest();
                         break;
+                    case TofCmdKind::kRestart:
+                        force_recover_.store(true);   // 交给主循环：下一轮执行原地重启（不阻塞投递方）
+                        break;
                 }
             }
         }

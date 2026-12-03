@@ -63,6 +63,7 @@ private:
     static esp_err_t TofGetHandler(httpd_req_t* req);
     static esp_err_t TofPutHandler(httpd_req_t* req);
     static esp_err_t TofResetHandler(httpd_req_t* req);
+    static esp_err_t TofRestartHandler(httpd_req_t* req);   ///< POST /api/tof/restart（投递命令，异步重启）
 
     // ---- 奖池/页数/标定 ----
     static esp_err_t PrizesGetHandler(httpd_req_t* req);
