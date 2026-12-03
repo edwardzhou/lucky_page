@@ -112,8 +112,8 @@ private:
     std::unique_ptr<IrSensor> ir_sensor_;
     // VL53L0X TOF 落体检测（2026-12-02）：传感器硬件阈值中断 → 任务 → TofFallFilter；事件回调里 want_trigger → 抽奖
     std::unique_ptr<TofSensor> tof_sensor_;
-    TofFallParams tof_params_{};          ///< Start() 参数（后台重试也要用）
-    static void TofRetryEntry(void* arg);  ///< 模块上电慢：每 1 s 重试 Start()，最多 20 次（不阻塞开机）
+    TofFallParams tof_params_{};          ///< 开机 Start() 用的参数（重试已由驱动内部负责）
+
     // 按钮触发闸门：软件去抖 + 限流（抽奖与打自检页各一个，互不饿死）
     ButtonGate draw_gate_{BUTTON_MODULE_DEBOUNCE_MS, BUTTON_MODULE_COOLDOWN_MS};
     ButtonGate testpage_gate_{BUTTON_MODULE_DEBOUNCE_MS, BUTTON_MODULE_COOLDOWN_MS};

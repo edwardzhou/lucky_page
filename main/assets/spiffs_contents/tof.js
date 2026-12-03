@@ -59,8 +59,8 @@
     $('winLabel').textContent=num(d&&d.near_mm)+' ~ '+num(d&&d.threshold_mm)+' mm';
     const valid=!!s.last_valid,mm=num(s.last_mm);
     const dv=$('distV');
-    if(!ready){dv.textContent='—';dv.className='tof-dist no-target';$('distSub').textContent=(d&&d.degraded)?'传感器降级，正在自动复位…':'传感器未就绪'}
-    else if(stalled){dv.textContent='停滞';dv.className='tof-dist no-target';$('distSub').textContent='已 '+(ageMs/1000).toFixed(1)+' 秒没有新帧，看门狗将自动复位传感器'}
+    if(!ready){dv.textContent='—';dv.className='tof-dist no-target';$('distSub').textContent=(d&&d.degraded)?'传感器已停止（自动复位已关闭，串口 tof restart 可重启）':'传感器未就绪'}
+    else if(stalled){dv.textContent='停滞';dv.className='tof-dist no-target';$('distSub').textContent='已 '+(ageMs/1000).toFixed(1)+' 秒没有新帧，正在自动恢复（原地重新初始化）'}
     // 没探测到物体 = 0（用户要求）：固件对无效帧已把 last_mm 置 0，这里按 last_valid 切灰色样式
     else if(!valid){dv.textContent='0 mm';dv.className='tof-dist no-target';$('distSub').textContent='未探测到物体 · 回波 '+(num(s.last_sig_mcps)).toFixed(2)+' Mcps · 环境 '+(num(s.last_amb_mcps)).toFixed(2)+' Mcps · SPAD '+num(s.last_spads)}
     else{dv.textContent=mm+' mm';dv.className='tof-dist'+(s.last_below?' in-window':'');$('distSub').textContent='有效 · 回波 '+(num(s.last_sig_mcps)).toFixed(2)+' Mcps · 环境 '+(num(s.last_amb_mcps)).toFixed(2)+' Mcps · SPAD '+num(s.last_spads)+(s.last_below?' · 在触发窗口内':' · 窗口外')}

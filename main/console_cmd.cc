@@ -1126,6 +1126,15 @@ static void CmdTof(const char* arg) {
         printf("已主动停止测距：约 1.5 s 后应判停滞，3 s 后自动硬复位恢复；用 tof 看「停滞自愈」+1\n");
         return;
     }
+    if (strncmp(arg, "restart", 7) == 0) {
+        if (tof == nullptr) {
+            printf("TOF 未启动（看启动日志 TofFall）\n");
+            return;
+        }
+        printf(tof->Restart() ? "TOF 已重启并就绪（计数保留）\n"
+                              : "TOF 重启失败或被拒绝（原因见上方 TofFall 日志；跑 tof 看归因）\n");
+        return;
+    }
     if (strncmp(arg, "set", 3) == 0) {
         CmdTofSet(arg + 3);
         return;
@@ -1660,7 +1669,7 @@ static void ProcessLine(char* line) {
                    "netcfg  （网络负载配置 + 内存余量）  wstat  （WiFi 驱动收发/丢包统计）\n"
                    "ir  （红外避障物体计数：状态/统计；ir reset 清零；ir debug on|off 明细）\n"
                    "irsim fast|glitch|gaps|chatter|slow|double|hold  （注入模拟波形自检计数逻辑）\n"
-                   "tof [stream on|off|reset|trigger on|off|scan|diag|xchk|xshut|simstall]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
+                   "tof [stream on|off|reset|restart|trigger on|off|scan|diag|xchk|xshut|simstall]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
                    "sndplay  sndwin  sndlose  sndtest [Hz] [ms]  sndvol <1-100>\n");
         } else if (strcmp(line, "draw") == 0) CmdDraw();
         else if (strcmp(line, "psample") == 0) CmdPsample();
