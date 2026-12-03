@@ -120,7 +120,7 @@
   // ---------- 接线 ----------
   $('saveBtn').onclick=()=>{const p=inputs(),err=validate(p);if(err){showMsg('paramMsg','err',err);return}save(p,'参数已保存并立即生效')};
   $('defaultsBtn').onclick=()=>{
-    const defs=(S.data&&S.data.defaults)||{near_mm:200,threshold_mm:500,confirm_frames:1,cooldown_ms:2000,gap_merge_ms:1000,min_sig_x100:100,trigger:false};
+    const defs=(S.data&&S.data.defaults)||{near_mm:100,threshold_mm:200,confirm_frames:1,cooldown_ms:2000,gap_merge_ms:1000,min_sig_x100:100,trigger:false};
     save({near_mm:num(defs.near_mm),threshold_mm:num(defs.threshold_mm),confirm_frames:num(defs.confirm_frames),cooldown_ms:num(defs.cooldown_ms),gap_merge_ms:num(defs.gap_merge_ms),min_sig_x100:num(defs.min_sig_x100)||0,trigger:!!defs.trigger},'已恢复出厂参数（触发关闭）');
   };
   $('resetBtn').onclick=async()=>{

@@ -348,6 +348,12 @@ void TofSensor::EnvironmentProbe(void* devp) {
     if (st != VL53L0X_ERROR_NONE) {
         ESP_LOGW(TAG, "环境探针：单次测距失败（错误码 %d，I2C 失败累计 %u）→ 传感器不开始测量，与校准失败同源",
                  static_cast<int>(st), tof_i2c::Errors());
+        // 总线都不通（-20 = CONTROL_INTERFACE = I2C 事务失败）时再往下探没有意义：
+        // 每次读会走 3×50 ms 重试，100 轮能把初始化拖长 30 s（2026-12-03 真机踩到，I2C 失败累计从 11 涨到 220）。
+        if (st == VL53L0X_ERROR_CONTROL_INTERFACE) {
+            ESP_LOGW(TAG, "环境探针：总线层面就失败 → 跳过寄存器轨迹（查接线/供电/上拉，不是传感器内部问题）");
+            return;
+        }
         // 决定性探针：手动启动一次测量，逐毫秒读 **RESULT__INTERRUPT_STATUS(0x13)** 与
         // RESULT__RANGE_STATUS(0x14)，看测量到底有没有完成。
         //   0x13 bit0..2 非 0 = 有新测量（ST API 的 GetMeasurementDataReady 就看它：当 GPIO 配成
@@ -357,15 +363,20 @@ void TofSensor::EnvironmentProbe(void* devp) {
         (void)VL53L0X_WrByte(dev, 0x00, 0x00);   // SYSTEM__MODE_START = 0（空闲）
         vTaskDelay(pdMS_TO_TICKS(2));
         (void)VL53L0X_WrByte(dev, 0x00, 0x01);   // 启动一次测量
-        int ready_at = -1, nonzero_at = -1, reads_ok = 0, range_bit0_at = -1;
+        int ready_at = -1, nonzero_at = -1, reads_ok = 0, range_bit0_at = -1, read_fails = 0;
         uint8_t last13 = 0xFF, last14 = 0xFF;
         for (int ms = 0; ms < 100; ++ms) {
             uint8_t v13 = 0, v14 = 0;
             if (VL53L0X_RdByte(dev, 0x13, &v13) == VL53L0X_ERROR_NONE) {
                 ++reads_ok;
+                read_fails = 0;
                 last13 = v13;
                 if (v13 && nonzero_at < 0) nonzero_at = ms;
                 if ((v13 & 0x07) != 0 && ready_at < 0) ready_at = ms;
+            } else if (++read_fails >= 3) {
+                ESP_LOGW(TAG, "环境探针：连续 3 次读 0x13 失败（I2C 失败累计 %u）→ 提前结束（总线问题，不是测距问题）",
+                         tof_i2c::Errors());
+                break;
             }
             if (VL53L0X_RdByte(dev, 0x14, &v14) == VL53L0X_ERROR_NONE) {
                 last14 = v14;

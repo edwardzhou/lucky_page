@@ -8,7 +8,7 @@
  // 红外计数（2026-11-28）：旧版 localStorage 里没有 ir，补默认
  db.ir=Object.assign({min_block_us:1000,gap_merge_us:1000000,count:0},db.ir||{});
  // TOF 落体检测（2026-12-02）：旧版 localStorage 里没有 tof，补默认
- db.tof=Object.assign({near_mm:50,threshold_mm:100,confirm_frames:1,cooldown_ms:2000,gap_merge_ms:1000,min_sig_x100:100,trigger:false,count:0},db.tof||{});
+ db.tof=Object.assign({near_mm:100,threshold_mm:200,confirm_frames:1,cooldown_ms:2000,gap_merge_ms:1000,min_sig_x100:100,trigger:false,count:0},db.tof||{});
  // 演示用距离轨迹（mm）：模拟下落穿过窗口 → 无目标，供 tof.html 曲线/闪动演示
  let tofDemoT=0,tofDemoHit=false,scanT0=-1;const tofDemoSeq=[8191,8191,8191,8191,8191,8191,140,95,80,70,62,58,8191,8191,8191,8191,8191,8191,8191,8191,8191,120,85,70,60,8191,8191,8191,8191,8191,8191,8191,8191,130,90,75,65,55,8191,8191,8191,8191,8191,8191,8191,8191,8191,8191,8191,8191,8191];
  function persist(){try{localStorage.setItem(key,JSON.stringify(db))}catch{}if(window.LUCKY_STANDALONE)parent.postMessage({type:'lucky-preview-state',state:db},'*')}

@@ -1031,25 +1031,37 @@ static void CmdTofXshut() {
                      (int)TOF_XSHUT_GPIO);
 }
 
-// tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] [合并窗口ms] —— 现场调参（落 NVS，立即生效）
+// tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] [合并窗口ms] [回波门限x100]
+// 现场调参：落 NVS；传感器就绪时立即生效。**未就绪也照样写 Settings** —— 传感器坏了/在自愈时
+// 恰恰最需要改参数（旧实现直接回「TOF 未就绪」把命令丢掉，2026-12-03 踩到）。
 static void CmdTofSet(const char* arg) {
     TofSensor* tof = Application::GetInstance().tof_sensor();
-    if (tof == nullptr || !tof->ready()) {
-        printf("TOF 未就绪\n");
-        return;
+    const bool ready = (tof != nullptr && tof->ready());
+    auto& s = Settings::GetInstance();
+    // 基准值：就绪用驱动里生效的，未就绪用 Settings（与 GET /api/tof 同口径）
+    TofFallParams base{};
+    if (ready) {
+        base = tof->Params();
+    } else {
+        base.near_mm = s.tof_near_mm();
+        base.threshold_mm = s.tof_thr_mm();
+        base.confirm_frames = s.tof_confirm();
+        base.cooldown_ms = s.tof_cool_ms();
+        base.gap_merge_ms = s.tof_gap_ms();
+        base.min_sig_x100 = s.tof_sig_x100();
+        base.trigger = s.tof_trigger() != 0;
     }
     int near = 0, far = 0, frames = 0, cool = 0, trig = -1, gap = -1, sig = -1;
     const int n = sscanf(arg, "%d %d %d %d %d %d %d", &near, &far, &frames, &cool, &trig, &gap, &sig);
     if (n < 4) {
-        const TofFallParams pu = tof->Params();
         printf("用法: tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] [合并窗口ms] [回波门限x100]\n");
-        printf("  当前 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 触发=%d / 合并窗口 %d ms / 回波门限 %d.%02d Mcps\n",
-               pu.near_mm, pu.threshold_mm, pu.confirm_frames, pu.cooldown_ms, pu.trigger ? 1 : 0, pu.gap_merge_ms,
-               pu.min_sig_x100 / 100, pu.min_sig_x100 % 100);
+        printf("  当前 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 触发=%d / 合并窗口 %d ms / 回波门限 %d.%02d Mcps%s\n",
+               base.near_mm, base.threshold_mm, base.confirm_frames, base.cooldown_ms, base.trigger ? 1 : 0,
+               base.gap_merge_ms, base.min_sig_x100 / 100, base.min_sig_x100 % 100,
+               ready ? "" : "（传感器未就绪，以上是 NVS 里的值）");
         return;
     }
-    auto& s = Settings::GetInstance();
-    TofFallParams p = tof->Params();
+    TofFallParams p = base;
     p.near_mm = near;
     p.threshold_mm = far;
     p.confirm_frames = frames;
@@ -1057,8 +1069,15 @@ static void CmdTofSet(const char* arg) {
     if (trig >= 0) p.trigger = trig != 0;
     if (gap >= 0) p.gap_merge_ms = gap;
     if (sig >= 0) p.min_sig_x100 = sig;
-    if (!tof->ApplyParams(p)) {
-        printf("参数非法（窗口须 0≤内<外≤2000 mm、帧数 1~10、冷却 0~10000 ms、合并窗口 100~10000 ms、回波门限 0~2000）\n");
+    const TofParamIssue issue = TofParamsCheck(p);
+    if (issue != TofParamIssue::kOk) {
+        printf("参数非法：%s（窗口须 0≤内<外≤2000 mm、帧数 1~10、冷却 0~10000 ms、合并窗口 100~10000 ms、"
+               "回波门限 0~2000）\n",
+               TofParamIssueText(issue));
+        return;
+    }
+    if (ready && !tof->ApplyParams(p)) {
+        printf("驱动拒绝该参数（取锁失败或校验不过），未保存\n");
         return;
     }
     s.set_tof_near_mm(p.near_mm);
@@ -1069,9 +1088,9 @@ static void CmdTofSet(const char* arg) {
     s.set_tof_sig_x100(p.min_sig_x100);
     s.set_tof_trigger(p.trigger ? 1 : 0);
     s.SaveSync();
-    printf("已应用并保存: 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 合并窗口 %d ms / 回波门限 %d.%02d Mcps / 触发=%s\n",
-           p.near_mm, p.threshold_mm, p.confirm_frames, p.cooldown_ms, p.gap_merge_ms, p.min_sig_x100 / 100,
-           p.min_sig_x100 % 100, p.trigger ? "开" : "关");
+    printf("已保存%s: 窗口 %d~%d mm / 连续 %d 帧 / 冷却 %d ms / 合并窗口 %d ms / 回波门限 %d.%02d Mcps / 触发=%s\n",
+           ready ? "并生效" : "（传感器未就绪，就绪后自动生效）", p.near_mm, p.threshold_mm, p.confirm_frames,
+           p.cooldown_ms, p.gap_merge_ms, p.min_sig_x100 / 100, p.min_sig_x100 % 100, p.trigger ? "开" : "关");
 }
 
 // tof —— VL53L0X 落体检测：状态 / tof stream on|off（真机标定）/ tof reset / tof trigger on|off

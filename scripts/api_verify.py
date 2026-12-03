@@ -265,8 +265,8 @@ if tof0 is not None:
           tof0["range"]["min_sig_x100_min"] <= tof0.get("min_sig_x100", -1) <= tof0["range"]["min_sig_x100_max"]
           and tof0.get("defaults", {}).get("min_sig_x100") == 100,
           f"min_sig_x100={tof0.get('min_sig_x100')} defaults={tof0.get('defaults', {}).get('min_sig_x100')}")
-    check("TOF 出厂窗口已改为 5~10 cm（50~100 mm）",
-          tof0.get("defaults", {}).get("near_mm") == 50 and tof0.get("defaults", {}).get("threshold_mm") == 100,
+    check("TOF 出厂窗口已改为 10~20 cm（100~200 mm）",
+          tof0.get("defaults", {}).get("near_mm") == 100 and tof0.get("defaults", {}).get("threshold_mm") == 200,
           f"defaults={tof0.get('defaults')}")
     check("TOF 无目标时 last_mm = 0（有目标时为实测距离）",
           (tof0["status"].get("last_valid") is False and tof0["status"].get("last_mm") == 0)

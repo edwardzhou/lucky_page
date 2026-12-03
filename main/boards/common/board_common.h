@@ -65,7 +65,7 @@ inline PrinterPins ResolvePrinterPins(int cfg_tx, int cfg_rx, int cfg_flow) {
 // ===== VL53L0X TOF 落体检测（**软件距离窗口**，2026-12-02；设计 specs/2026-12-02-vl53l0x-tof.md）=====
 // 传感器顺着下落路径看；High-speed profile 20 ms 一帧；**GPIO1 每帧中断**（NEW_MEASURE_READY），
 // 每帧读回距离，由 TofFallFilter 判断"落在 [TOF_NEAR_MM, TOF_THRESHOLD_MM] 窗口"且连续 N 帧 → 一次下落。
-// ⚠ 不用硬件阈值中断：ST API 的阈值上限 255 mm（超了会整表覆盖 20 ms 时序预算），而现场要求 20~50 cm 窗口。
+// ⚠ 不用硬件阈值中断：ST API 的阈值上限 255 mm（超了会整表覆盖 20 ms 时序预算）。
 // 引脚 TOF_I2C_SDA_GPIO / TOF_I2C_SCL_GPIO / TOF_INT_GPIO / TOF_XSHUT_GPIO 由各板 config.h 定义；
 // XSHUT 为 -1 时未接（模块板载 47 kΩ 上拉，传感器常开）。
 // 手册上限 400 kHz，但 2026-12-02 真机实测：400 kHz 型号寄存器读回 0x56（应为 0xEE）；100 kHz 能读对，
@@ -75,10 +75,9 @@ inline PrinterPins ResolvePrinterPins(int cfg_tx, int cfg_rx, int cfg_flow) {
 #define TOF_I2C_ADDR            0x29     // 出厂默认地址；不做多传感器改址
 #define TOF_TIMING_BUDGET_US    20000    // High-speed profile；也是 API 硬下限（vl53l0x_api_core.cpp cMinTimingBudget）
 #define TOF_MODEL_ID            0xEE     // 寄存器 0xC0 期望值
-// 出厂窗口 5~10 cm（用户 2026-12-03 重新指定；此前 20~50 cm 时 Ø25 mm 瓶子回波只有 0.3~0.9 Mcps，
-// 与内部串扰噪声 0.1~0.29 重叠；5~10 cm 处瓶子回波 ≥ 12 Mcps，分得很开）
-#define TOF_NEAR_MM             50       // 窗口内边界（近）：≥ 此值才算在区内
-#define TOF_THRESHOLD_MM        100      // 窗口外边界（远）：≤ 此值才算在区内
+// 出厂窗口 10~20 cm（用户 2026-12-03 定；此前试过 20~50 cm 与 5~10 cm）
+#define TOF_NEAR_MM             100      // 窗口内边界（近）：≥ 此值才算在区内
+#define TOF_THRESHOLD_MM        200      // 窗口外边界（远）：≤ 此值才算在区内
 #define TOF_CONFIRM_FRAMES      2        // 出厂连续确认帧数（真实落体每次只 1~2 帧有效）
 #define TOF_COOLDOWN_MS         2000     // 出厂冷却
 // 空隙合并窗口（用户规则 2026-12-02）：距最后一个窗内帧 ≥ 1 s 才算物体离开；1 s 内断断续续看到 = 同一个物体，只计一次

@@ -135,6 +135,9 @@ public:
     void set_ir_gap_merge_us(int v) { ir_gap_merge_us_ = v; }
     // TOF 落体检测参数（2026-12-02，设计 specs/2026-12-02-vl53l0x-tof.md §11）。运行期由 TofSensor 读取并过
     // TofParamsCheck；范围校验在写入侧（HTTP/串口）。不属于网络配置：恢复默认不碰。tof_trigger 出厂 0（安全）。
+    // 出厂窗口：与 board_common.h 的 TOF_NEAR_MM / TOF_THRESHOLD_MM 同值（settings.cc 的 static_assert 锁死）
+    static constexpr int kDefaultTofNearMm = 100;       ///< 窗口内边界（近）出厂值 mm（= 10 cm）
+    static constexpr int kDefaultTofThresholdMm = 200;  ///< 窗口外边界（远）出厂值 mm（= 20 cm）
     int tof_thr_mm() const { return tof_thr_mm_; }
     void set_tof_thr_mm(int v) { tof_thr_mm_ = v; }
     int tof_near_mm() const { return tof_near_mm_; }   ///< 窗口内边界（近，mm）；0 = 不设下限
@@ -267,9 +270,9 @@ private:
     int ir_min_block_us_ = 1000;
     int ir_gap_merge_us_ = 1000000;
     // ---- TOF 落体检测参数；默认值须与 board_common.h 的 TOF_THRESHOLD_MM / TOF_CONFIRM_FRAMES / TOF_COOLDOWN_MS /
-    //      TOF_TRIGGER_DEFAULT 一致（settings.cc 有 static_assert 锁死）----
-    int tof_thr_mm_ = 500;        // 窗口外边界（远）
-    int tof_near_mm_ = 200;       // 窗口内边界（近）
+    //      TOF_TRIGGER_DEFAULT 一致（settings.cc 有 static_assert 锁死；窗口两个值走下面的 kDefaultTof* 常量）----
+    int tof_thr_mm_ = kDefaultTofThresholdMm;   // 窗口外边界（远）
+    int tof_near_mm_ = kDefaultTofNearMm;       // 窗口内边界（近）
     int tof_confirm_ = 2;
     int tof_cool_ms_ = 2000;
     int tof_gap_ms_ = 1000;       // 空隙合并窗口（ms）

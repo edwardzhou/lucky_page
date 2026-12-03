@@ -13,10 +13,14 @@
 // 红外计数参数的出厂默认只认 board_common.h 一处：字段表/成员初值若与它漂移，这里编译不过
 static_assert(IR_MIN_BLOCK_US == 1000 && IR_GAP_MERGE_US == 1000000,
               "Settings 里红外参数默认值须与 board_common.h 的 IR_MIN_BLOCK_US / IR_GAP_MERGE_US 一致");
-static_assert(TOF_THRESHOLD_MM == 100 && TOF_NEAR_MM == 50 && TOF_CONFIRM_FRAMES == 2 &&
-                  TOF_COOLDOWN_MS == 2000 && TOF_TRIGGER_DEFAULT == 0 && TOF_GAP_MERGE_MS == 1000 &&
-                  TOF_MIN_SIG_X100 == 100,
-              "Settings 里 TOF 参数默认值须与 board_common.h 的 TOF_* 宏一致");
+// 窗口（near/threshold）直接引用 board_common.h 的宏（字段表同一来源），成员初值走 Settings::kDefaultTof* 常量；
+// 其余非窗口参数的初值是字面量，靠这条断言与宏锁死。
+static_assert(Settings::kDefaultTofNearMm == TOF_NEAR_MM &&
+                  Settings::kDefaultTofThresholdMm == TOF_THRESHOLD_MM,
+              "Settings 的 TOF 窗口默认值须与 board_common.h 的 TOF_NEAR_MM / TOF_THRESHOLD_MM 一致");
+static_assert(TOF_CONFIRM_FRAMES == 2 && TOF_COOLDOWN_MS == 2000 && TOF_TRIGGER_DEFAULT == 0 &&
+                  TOF_GAP_MERGE_MS == 1000 && TOF_MIN_SIG_X100 == 100,
+              "Settings 里 TOF 非窗口参数默认值须与 board_common.h 的 TOF_* 宏一致");
 
 Settings& Settings::GetInstance() {
     static Settings instance;
@@ -84,8 +88,8 @@ static const std::vector<IntField>& IntFields() {
         {"eth_dhcp",         &Settings::eth_dhcp_,          1},   // 以太网 1=DHCP / 0=静态（S3-ETH 板型）
         {"ir_min_blk_us",    &Settings::ir_min_block_us_,   1000},      // 红外最短有效遮挡（µs）
         {"ir_gap_mrg_us",    &Settings::ir_gap_merge_us_,   1000000},   // 红外空隙合并窗口（µs）
-        {"tof_thr_mm",      &Settings::tof_thr_mm_,         500},       // TOF 窗口外边界（远）mm
-        {"tof_near_mm",     &Settings::tof_near_mm_,        200},       // TOF 窗口内边界（近）mm
+        {"tof_thr_mm",      &Settings::tof_thr_mm_,         TOF_THRESHOLD_MM},  // TOF 窗口外边界（远）mm
+        {"tof_near_mm",     &Settings::tof_near_mm_,        TOF_NEAR_MM},       // TOF 窗口内边界（近）mm
         {"tof_confirm",     &Settings::tof_confirm_,        2},        // TOF 连续确认帧数
         {"tof_cool_ms",     &Settings::tof_cool_ms_,        2000},     // TOF 冷却 ms
         {"tof_gap_ms",      &Settings::tof_gap_ms_,         1000},     // TOF 空隙合并窗口 ms（1 s 内再看到 = 同一物体）
