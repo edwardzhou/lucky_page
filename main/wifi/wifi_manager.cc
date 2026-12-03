@@ -7,6 +7,7 @@
 //   ③ 任何网络失败都不得 abort（抽奖机不能因为 WiFi 变砖）
 //   ④ 已连接时扫描会打断 STA（状态白名单不放松）；用户连接同样受白名单约束
 #include "wifi/wifi_manager.h"
+#include "wifi/wifi_scan_policy.h"
 
 #include <algorithm>
 
@@ -49,6 +50,7 @@ WifiStaState s_state = WifiStaState::kIdle;   // 显式状态机（借鉴 page-p
 std::vector<WifiSavedNetwork> s_candidates;   // 待尝试网络（按优先级）
 size_t s_cand_index = 0;
 bool s_scan_running = false;
+WifiStaState s_scan_state_before = WifiStaState::kIdle;   ///< 扫描开始前的状态（已连接时扫描期间/结束后都保持连接态）
 bool s_scan_ready = false;
 std::vector<WifiScanEntry> s_scan_cache;
 std::string s_scan_error;
@@ -413,7 +415,7 @@ void StaEventHandler(void*, esp_event_base_t base, int32_t id, void* data) {
                 Lock();
                 if (!s_scan_async_pending) {
                     s_scan_running = false;
-                    SetState(WifiStaState::kIdle);
+                    WiFiApState();   // 同步扫描的事件：按驱动事实对齐（已连接不能被打回 kIdle）
                     Unlock();
                     break;
                 }
@@ -444,7 +446,8 @@ void StaEventHandler(void*, esp_event_base_t base, int32_t id, void* data) {
                 }
                 s_scan_running = false;
                 s_scan_ready = true;
-                SetState(WifiStaState::kIdle);
+                SetState(WifiStaStateAfterScan(s_scan_state_before));
+                WiFiApState();
                 Unlock();
                 ESP_LOGI(TAG, "异步扫描完成：%zu 个网络", s_scan_cache.size());
                 break;
@@ -505,12 +508,7 @@ void RegisterHandlersOnce() {
     s_handlers_registered = true;
 }
 
-/// 扫描被拒时的指引：与「更换网络」的连接指引一致（先断开、凭据保留）
-std::string ScanRefusedMessage(WifiStaState st) {
-    return (st == WifiStaState::kConnected)
-               ? "已连接路由器，扫描会中断网络。更换网络请先「断开 WiFi 连接」（凭据保留，连不上会自动连回）"
-               : "正在连接中，请稍候再扫描";
-}
+
 
 /// 当前生效的 AP 密码：Settings 有值且合法 → 用它；否则用默认 kApPass。
 std::string ApPasswordEffective() {
@@ -611,26 +609,26 @@ bool Scan(std::vector<WifiScanEntry>* out, std::string* error) {
         if (error) *error = "WiFi 未启动";
         return false;
     }
-    // ⚠️ 状态白名单必须真的生效（page-player 状态表：CONNECTING/CONNECTED 禁止扫描）。
-    // 实测教训：连着路由器时扫描会打断 STA 连接（射频离开服务信道），
-    // 甚至让设备在网络上失联一段时间 —— 写了规则不接线等于没写。
+    // 2026-12-03：已连接也允许扫描（用户要求"扫描不需要先断开"）。扫描 2~3 s 内射频离开工作信道，
+    // 设备网络会短暂卡顿，连接保持；弱信号下偶发掉线由后台退避重连兜底。
+    // ⚠ 已连接时扫描期间/结束都不改状态（否则页面显示掉线、还可能触发后台重连）—— 见 wifi_scan_policy。
     Lock();
     const WifiStaState st = s_state;
-    Unlock();
     if (!WifiStaCanScan(st)) {
-        if (error) *error = ScanRefusedMessage(st);
-        ESP_LOGW(TAG, "拒绝扫描：当前状态 %s（避免打断已建立的连接）", WifiStaStateName(st));
+        Unlock();
+        if (error) *error = ScanRefusedText(st);
+        ESP_LOGW(TAG, "拒绝扫描：当前状态 %s（正在连接/正在扫描）", WifiStaStateName(st));
         return false;
     }
-    Lock();
+    s_scan_state_before = st;
     s_scan_running = true;
-    SetState(WifiStaState::kScanning);
+    SetState(WifiStaStateDuringScan(st));
     wifi_scan_config_t cfg = {};
     cfg.show_hidden = false;
     esp_err_t err = esp_wifi_scan_start(&cfg, true);
     if (err != ESP_OK) {
         s_scan_running = false;
-        SetState(WifiStaState::kIdle);
+        SetState(WifiStaStateAfterScan(s_scan_state_before));
         Unlock();
         if (error) *error = std::string("扫描启动失败: ") + esp_err_to_name(err);
         return false;
@@ -641,13 +639,14 @@ bool Scan(std::vector<WifiScanEntry>* out, std::string* error) {
     std::vector<wifi_ap_record_t> recs(n);
     if (n > 0 && esp_wifi_scan_get_ap_records(&n, recs.data()) != ESP_OK) {
         s_scan_running = false;
-        SetState(WifiStaState::kIdle);
+        SetState(WifiStaStateAfterScan(s_scan_state_before));
         Unlock();
         if (error) *error = "读取扫描结果失败";
         return false;
     }
     s_scan_running = false;
-    SetState(WifiStaState::kIdle);   // 扫描结束回到空闲（是否已连由状态刷新兜底）
+    SetState(WifiStaStateAfterScan(s_scan_state_before));   // 已连接 → 保持 kConnected；其余回 kIdle
+    WiFiApState();                                          // 用驱动事实兜底（扫描期间若真的掉线 → kDisconnected）
     Unlock();
 
     out->clear();
@@ -982,22 +981,23 @@ bool StartAsyncScan(std::string* error) {
     WifiStaState st = s_state;
     if (!WifiStaCanScan(st)) {
         Unlock();
-        if (error) *error = ScanRefusedMessage(st);
-        ESP_LOGW(TAG, "拒绝扫描：当前状态 %s（避免打断已建立的连接）", WifiStaStateName(st));
+        if (error) *error = ScanRefusedText(st);
+        ESP_LOGW(TAG, "拒绝扫描：当前状态 %s（正在连接/正在扫描）", WifiStaStateName(st));
         return false;
     }
+    s_scan_state_before = st;
     s_scan_running = true;
     s_scan_ready = false;
     s_scan_async_pending = true;   // 只有"我们发起的异步扫描"才在 SCAN_DONE 里取结果
     s_scan_cache.clear();
     s_scan_error.clear();
-    SetState(WifiStaState::kScanning);
+    SetState(WifiStaStateDuringScan(st));   // 已连接 → 保持 kConnected
     wifi_scan_config_t cfg = {};
     cfg.show_hidden = false;
     esp_err_t err = esp_wifi_scan_start(&cfg, false);   // false = 非阻塞（结果走 SCAN_DONE）
     if (err != ESP_OK) {
         s_scan_running = false;
-        SetState(WifiStaState::kIdle);
+        SetState(WifiStaStateAfterScan(s_scan_state_before));
         Unlock();
         if (error) *error = std::string("扫描启动失败: ") + esp_err_to_name(err);
         return false;

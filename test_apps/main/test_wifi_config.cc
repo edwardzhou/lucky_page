@@ -251,7 +251,7 @@ TEST(WifiStaState, ScanAllowedOnlyWhenIdleOrDisconnected) {
     EXPECT_TRUE(WifiStaCanScan(WifiStaState::kDisconnected));
     EXPECT_FALSE(WifiStaCanScan(WifiStaState::kScanning));    // 防扫描堆叠
     EXPECT_FALSE(WifiStaCanScan(WifiStaState::kConnecting));
-    EXPECT_FALSE(WifiStaCanScan(WifiStaState::kConnected));
+    EXPECT_TRUE(WifiStaCanScan(WifiStaState::kConnected));    // 2026-12-03 需求变更：已连接也可扫描（策略见 wifi_scan_policy）
 }
 
 TEST(WifiStaState, ConnectAllowedOnlyWhenIdleOrDisconnected) {

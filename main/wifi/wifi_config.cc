@@ -297,11 +297,8 @@ const char* WifiStaStateName(WifiStaState s) {
     return "?";
 }
 
-bool WifiStaCanScan(WifiStaState s) {
-    // 扫描与连接/已连接互斥（ESP-IDF 会返回 ESP_ERR_WIFI_STATE；
-    // page-player 曾因静默忽略该错误导致"点扫描无效果"）
-    return s == WifiStaState::kIdle || s == WifiStaState::kDisconnected;
-}
+// WifiStaCanScan 的实现已移到 wifi_scan_policy.cc（2026-12-03：已连接也可扫描；纯函数，主机可测）
+
 
 bool WifiStaCanConnect(WifiStaState s) {
     return s == WifiStaState::kIdle || s == WifiStaState::kDisconnected;

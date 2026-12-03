@@ -27,7 +27,7 @@ enum class WifiStaState {
 const char* WifiStaStateName(WifiStaState s);
 
 /// 操作白名单（来自 page-player 的状态×操作表；有单测锁定）
-bool WifiStaCanScan(WifiStaState s);      ///< kScanning/kConnecting/kConnected 时禁止再扫
+bool WifiStaCanScan(WifiStaState s);      ///< 已连接也可扫（2026-12-03）；仅 kScanning/kConnecting 禁止（实现在 wifi_scan_policy.cc）
 bool WifiStaCanConnect(WifiStaState s);   ///< kScanning/kConnecting/kConnected 时禁止再连
 
 /// 状态快照：定长 POD，跨线程读（与设计 D23 seqlock 同规）

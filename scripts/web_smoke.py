@@ -162,10 +162,27 @@ def main():
         print("\n== WiFi 连接流程（设计 specs/2026-12-02-wifi-connect-ux.md）==")
         wf = page_objs["wifi"]
         # 清单行不得再带密码框（R2）；密码弹窗与显示开关存在（R3/R4）；扫描动画容器存在（R1）
-        wf.evaluate("async()=>{const r=await fetch('/api/wifi/scan',{method:'POST'});await r.json().catch(()=>{})}")
-        wf.wait_for_timeout(2500)
-        has_rows = wf.locator("#aplist .ap").count() > 0
+        # 点页面上的「扫描 WiFi」按钮（走真实用户路径：scan() → POST → pollScan 每秒取结果并渲染）。
+        # 直接 fetch POST 不会启动页面的轮询，WLAN 列表永远是空的（曾因此假红）。
+        wf.click("#scanBtn")
+        # 扫描约 2~4 s（13 信道），页面在 POST 后由 pollScan 每秒轮询才渲染 → 轮询等列表出现，最多 10 s
+        has_rows = False
+        for _ in range(12):
+            wf.wait_for_timeout(1000)
+            # ⚠ 扫描期间 #aplist 里是 3 个骨架占位行（.ap.skel），不能算"清单已渲染"
+            if wf.locator("#aplist .ap:not(.skel) .ap-act button").count() > 0:
+                has_rows = True
+                break
         check("wifi 热点清单已渲染（设备已扫描）", has_rows)
+        # 2026-12-03 用户要求：「附近 WiFi」清单卡必须在「以太网（有线）」卡之前（DOM 顺序 + 视觉顺序）
+        order = wf.evaluate(
+            "() => {const near=document.getElementById('aplist').closest('.card');"
+            "const eth=document.getElementById('ethCard');"
+            "if(!near||!eth)return {ok:false,why:'缺卡片'};"
+            "const dom=near.compareDocumentPosition(eth)&Node.DOCUMENT_POSITION_FOLLOWING;"
+            "const ny=near.getBoundingClientRect().top,ey=eth.getBoundingClientRect().top;"
+            "return {ok:!!dom&&ny<ey,why:'near='+Math.round(ny)+' eth='+Math.round(ey)}}")
+        check("wifi 「附近 WiFi」卡在「以太网（有线）」之前", order.get("ok"), str(order))
         if has_rows:
             check("wifi 清单行不含密码输入框", wf.locator("#aplist input").count() == 0)
             check("wifi 清单行有「连接」按钮", wf.locator("#aplist .ap button.pri").count() >= 1)

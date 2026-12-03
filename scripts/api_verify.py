@@ -499,24 +499,41 @@ expect_status("POST /api/wifi/disconnect 带坏 JSON → 400", "POST", "/api/wif
 expect_status("POST /api/wifi/reconnect 带坏 JSON → 400", "POST", "/api/wifi/reconnect", 400,
               "{not json")
 
-print("\n⑥ 扫描（阻塞 2~4s；已连接路由器时应被状态白名单拒绝）")
-wifi_state = call("GET", "/api/wifi")[1]
-sta_state = json.loads(wifi_state).get("sta_state") if wifi_state else "?"
-code, body, _ = call("POST", "/api/wifi/scan", timeout=15)
+print("\n⑥ 扫描（异步：POST 启动 → GET 轮询；2026-12-03 起已连接也可以扫，连接不得被打断）")
+w0 = json.loads(call("GET", "/api/wifi")[1] or "{}")
+sta_state = w0.get("sta_state", "?")
+ip0 = w0.get("ip", "")
+code, body, _ = call("POST", "/api/wifi/scan", timeout=20)
 if code == 200:
-    nets = json.loads(body)
-    check(f"未连接时扫描返回网络列表（{len(nets)} 个）", isinstance(nets, list))
+    check("POST 扫描异步启动（status=started）", json.loads(body).get("status") == "started", body[:120])
+    nets, running, err_scan = [], True, None
+    for _ in range(12):
+        time.sleep(1)
+        c2, d2, _ = call("GET", "/api/wifi/scan")
+        dj = json.loads(d2 or "{}")
+        running = bool(dj.get("running"))
+        nets, err_scan = dj.get("aps") or [], dj.get("error")
+        if not running:
+            break
+    check("扫描完成（不再 running）", not running, f"running={running}")
+    check(f"扫描返回网络列表（{len(nets)} 个；当前 {sta_state}，错误 {err_scan!r}）", isinstance(nets, list))
     if nets:
-        check("扫描结果含 rssi/bars/secure", all(k in nets[0] for k in ("ssid", "rssi", "bars", "secure")))
-elif code in (409, 503):
-    # 已连接时拒绝扫描是正确的（否则会打断 STA 连接 —— 真机踩坑）
-    check(f"已连接({sta_state})时扫描被拒绝且给出原因", b"\u" in body or len(body) > 10, body[:160])
+        check("扫描结果含 ssid/rssi/bars/secure", all(k in nets[0] for k in ("ssid", "rssi", "bars", "secure")))
+elif code == 409:
+    check(f"仅连接在途才允许拒绝（当前 {sta_state}）", sta_state in ("CONNECTING", "SCANNING"),
+          f"HTTP 409 但状态={sta_state}")
+    check("拒绝时给出设备原因", len(body) > 10, body[:160])
 else:
     check("扫描返回 200 或 409", False, f"HTTP {code}")
-time.sleep(2)
+time.sleep(1)
 code, data, _ = call("GET", "/api/wifi")
-check("扫描后 WiFi 仍可达（连接未被扫描打断）", code == 200,
-      f"HTTP {code}")
+w1 = json.loads(data) if code == 200 else {}
+check("扫描后 WiFi 仍可达", code == 200, f"HTTP {code}")
+if sta_state == "CONNECTED":
+    # 关键回归：已连接时扫描不得改变连接状态与 IP（旧实现会把状态切成扫描/空闲 → 触发重连）
+    check("已连接时扫描未打断连接（状态仍 CONNECTED、IP 不变）",
+          w1.get("sta_state") == "CONNECTED" and w1.get("ip") == ip0,
+          f"扫描前 {sta_state}/{ip0} → 扫描后 {w1.get('sta_state')}/{w1.get('ip')}")
 
 print("\n⑦ 打印机状态（只读检查，**不出纸**）")
 code, data, _ = call("GET", "/api/status")
