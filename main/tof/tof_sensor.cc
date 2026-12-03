@@ -569,7 +569,7 @@ bool TofSensor::ReadOneFrame(int64_t now_us) {
         msg.mm = mm;
         msg.sig_x100 = sig_x100;
         msg.amb_x100 = static_cast<int32_t>(static_cast<int64_t>(d.AmbientRateRtnMegaCps) * 100 / 65536);
-        msg.last_spads = static_cast<int16_t>(d.EffectiveSpadRtnCount);
+        msg.last_spads = static_cast<int32_t>(d.EffectiveSpadRtnCount);   // 8.8 格式 uint16（曾用 int16 截断成负数）
         msg.range_status = d.RangeStatus;
         if (valid) msg.flags |= kTofFlagValid;
         if (below) msg.flags |= kTofFlagBelow;

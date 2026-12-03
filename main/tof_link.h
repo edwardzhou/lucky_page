@@ -53,7 +53,7 @@ struct TofMsg {
     int16_t model_id = 0;
     int16_t rev_major = 0;
     int16_t rev_minor = 0;
-    int16_t last_spads = 0;
+    int32_t last_spads = 0;       ///< ST 的 EffectiveSpadRtnCount 是 uint16 **8.8 格式**（如 50180 = 196 个 SPAD），不能塞 int16
     int32_t mm = 0;
     int32_t sig_x100 = 0;
     int32_t amb_x100 = 0;
