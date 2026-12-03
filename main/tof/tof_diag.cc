@@ -274,10 +274,10 @@ void Run() {
     } else {
         printf("① 空闲电平：驱动持有 I2C 总线（引脚归 I2C），跳过线路采样\n");
     }
-    if (idle.sda_float == 0 || idle.scl_float == 0) {
+    if (own_bus && (idle.sda_float == 0 || idle.scl_float == 0)) {
         printf("   ⚠ 悬空读不到高：模块的外部上拉没起作用（模块没供电，或上拉接在没电的 VIN 上）\n");
     }
-    if (idle.low_sda != 0 || idle.low_scl != 0) {
+    if (own_bus && (idle.low_sda != 0 || idle.low_scl != 0)) {
         printf("   ⚠ 空闲时出现低电平：有东西在拉线（接触不良 / 短路 / 别的器件）—— I2C 必然间歇失败\n");
     }
 
