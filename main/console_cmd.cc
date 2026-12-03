@@ -27,6 +27,8 @@
 #include "printer/gbk_encoder.h"
 #include "printer/printer_uart.h"
 #include "printer/printer_probe.h"
+#include "tof/tof_diag.h"
+#include "tof_fail_reason.h"
 #include "tof/tof_i2c_bus.h"
 #include "lottery/time_source.h"
 #include "wifi/wifi_config.h"
@@ -1104,6 +1106,10 @@ static void CmdTof(const char* arg) {
         CmdTofXshutCheck();
         return;
     }
+    if (strncmp(arg, "diag", 4) == 0) {
+        tof_diag::Run();
+        return;
+    }
     if (strncmp(arg, "xshut", 5) == 0) {
         CmdTofXshut();
         return;
@@ -1176,8 +1182,11 @@ static void CmdTof(const char* arg) {
     const TofSensor::TofStatus st = tof->Status();
     const TofFallSnapshot& p = st.pass;
     if (!st.ready) {
-        printf("TOF 未就绪%s：SDA=G%d SCL=G%d INT=G%d，I2C 失败累计 %lld（查接线/供电/地址 0x29；看启动日志 TofFall）\n",
-               st.degraded ? "（运行中降级）" : "", st.sda, st.scl, st.pin_int, (long long)st.i2c_errors);
+        printf("TOF 未就绪%s：SDA=G%d SCL=G%d INT=G%d，I2C 失败累计 %lld（重试吸收 %lld；查接线/供电/地址 0x29；看启动日志 TofFall）\n",
+               st.degraded ? "（运行中降级）" : "", st.sda, st.scl, st.pin_int, (long long)st.i2c_errors,
+               (long long)st.i2c_retries);
+        if (st.fail_reason != static_cast<int>(TofFailReason::kOk)) printf("  归因：%s\n", TofFailReasonText(static_cast<TofFailReason>(st.fail_reason)));
+        printf("  → 跑 `tof diag`（约 5 s）可直接判定：总线 / 供电复位 / 模块损坏\n");
         return;
     }
     printf("TOF: SDA=G%d SCL=G%d INT=G%d(电平 %d)  型号 0x%02X rev %d.%d  预算 %d µs%s\n", st.sda, st.scl,
@@ -1651,7 +1660,7 @@ static void ProcessLine(char* line) {
                    "netcfg  （网络负载配置 + 内存余量）  wstat  （WiFi 驱动收发/丢包统计）\n"
                    "ir  （红外避障物体计数：状态/统计；ir reset 清零；ir debug on|off 明细）\n"
                    "irsim fast|glitch|gaps|chatter|slow|double|hold  （注入模拟波形自检计数逻辑）\n"
-                   "tof [stream on|off|reset|trigger on|off|scan|xchk|xshut|simstall]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
+                   "tof [stream on|off|reset|trigger on|off|scan|diag|xchk|xshut|simstall]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
                    "sndplay  sndwin  sndlose  sndtest [Hz] [ms]  sndvol <1-100>\n");
         } else if (strcmp(line, "draw") == 0) CmdDraw();
         else if (strcmp(line, "psample") == 0) CmdPsample();

@@ -44,6 +44,7 @@ idf_component_register(
         "ir_pass_counter.cc"
         "tof_fall_filter.cc"
         "tof_stall_watch.cc"
+        "tof_fail_reason.cc"
         "nvs_saver.cc"
         "page_mapping.cc"
         "page_adjust.cc"

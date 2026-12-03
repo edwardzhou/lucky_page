@@ -57,6 +57,7 @@ public:
         int64_t last_frame_age_ms = -1;  ///< 距最近一帧的毫秒数（-1 = 还没有帧）—— 停滞诊断
         uint32_t stalls = 0;         ///< 判为「静默停滞」并触发自愈的次数（运行期累计）
         uint32_t recover_fails = 0;  ///< 连续自愈失败次数（>0 = 正在退避重试；成功归零）
+        int fail_reason = 0;        ///< 未就绪的归因（TofFailReason 的整数值；0 = 正常，见 tof_fail_reason.h）
         bool cal_fallback = false;   ///< ⚠ 参考校准失败、用默认校准值继续（精度可能略降；环境探针日志有原因）
         bool stream = false;         ///< 流式模式
         bool injecting = false;      ///< tofsim 自检中（真实中断已暂停）
@@ -188,6 +189,7 @@ private:
     std::atomic<uint32_t> recover_delay_ms_{3000};  ///< 本次恢复任务的延迟（自愈失败按退避加大）
     std::atomic<uint32_t> recover_fails_{0};        ///< 连续自愈失败次数（成功归零；进 Status 供排障）
     std::atomic<bool> cal_fallback_{false};         ///< ⚠ 本次启动参考校准失败、用默认校准值继续（精度可能略降）
+    std::atomic<int> fail_reason_{0};            ///< 最近一次启动失败的归因（TofFailReason；就绪时归零）
     // 以下只在持锁时读写
     TofFallParams params_{kDefaults};
     int last_mm_ = 0;

@@ -7,6 +7,7 @@
 
 #include "esp_log.h"
 #include "tof/tof_i2c_bus.h"
+#include "tof_fail_reason.h"
 #include "vl53l0x_api.h"
 #include "vl53l0x_platform.h"
 
@@ -116,6 +117,7 @@ bool TofSensor::Start(const TofFallParams& params) {
                  TOF_I2C_ADDR, esp_err_to_name(e), static_cast<int>(TOF_I2C_SDA_GPIO),
                  static_cast<int>(TOF_I2C_SCL_GPIO));
         impl_.reset();
+        fail_reason_.store(static_cast<int>(TofFailReason::kBus));   // 0x29 都探不到：总线/供电/接线
         return false;
     }
     VL53L0X_DEV dev = &impl_->dev;
@@ -127,8 +129,10 @@ bool TofSensor::Start(const TofFallParams& params) {
     uint32_t spad_count = 0;
     uint8_t is_aperture = 0, vhv = 0, phase = 0;
     VL53L0X_Error st = VL53L0X_ERROR_NONE;
+    bool data_init_ok = false;
     do {
         if ((st = Step("DataInit", VL53L0X_DataInit(dev))) != VL53L0X_ERROR_NONE) break;
+        data_init_ok = true;
         if ((st = Step("GetDeviceInfo", VL53L0X_GetDeviceInfo(dev, &impl_->info))) != VL53L0X_ERROR_NONE) break;
         // ⚠ 型号在 ProductType（0xC0 读出的字节）；ProductId 是 check_part_used 填的字符串 "VL53L0X"，
         //   取 ProductId[0] 会得到 'V' = 0x56 —— 2026-12-02 真机就踩了这个（误判成模块坏，实际是自己读错字段）。
@@ -210,12 +214,25 @@ bool TofSensor::Start(const TofFallParams& params) {
     if (st != VL53L0X_ERROR_NONE) {
         ESP_LOGW(TAG, "VL53L0X 初始化失败（I2C 失败累计 %u）→ TOF 不可用，不影响抽奖/打印",
                  tof_i2c::Errors());
+        // 归因（纯函数 TofClassifyStartFailure）：读两处"DataInit 之后必然被改写"的寄存器 ——
+        // 都回到上电默认值 = 芯片在测量启动后被复位（2026-12-03 真机 tof diag 3/3 复现：模块供电带不动激光脉冲）。
+        uint8_t irq_cfg = 0xFF, reg_tuning = 0xFF;
+        const bool read_ok =
+            VL53L0X_RdByte(dev, 0x0A, &irq_cfg) == VL53L0X_ERROR_NONE &&
+            VL53L0X_RdByte(dev, 0x24, &reg_tuning) == VL53L0X_ERROR_NONE;
+        const TofFailReason reason =
+            TofClassifyStartFailure(data_init_ok, static_cast<int>(st), read_ok, irq_cfg, reg_tuning);
+        fail_reason_.store(static_cast<int>(reason));
+        if (reason != TofFailReason::kOther) {
+            ESP_LOGW(TAG, "未就绪归因：%s", TofFailReasonText(reason));
+        }
         // 失败也要把传感器送回干净状态，否则下一次重试会接着失败（真机：连续重试时 SPAD 一直报 -20）
         VL53L0X_StopMeasurement(dev);   // 内部把模式切回单次测距（standby）
         tof_i2c::Close(impl_->i2c);
         impl_.reset();
         return false;
     }
+    fail_reason_.store(static_cast<int>(TofFailReason::kOk));   // 初始化链全过：归因清零（此后若降级，归因由降级路径自己写）
 
     // ③ GPIO 中断脚：输入 + 内部上拉（模块已有 47 kΩ 上拉到 VDD；内部上拉抬高高电平余量），下降沿 = GPIO1 拉低
     gpio_config_t io = {};
@@ -361,6 +378,7 @@ void TofSensor::EnvironmentProbe(void* devp) {
         //   0x13 与 0x14 都不动 = 传感器真的没测完（激光器/供电）。
         //   ⚠ 旧版这里读的是 0x54（读错寄存器），"就绪于从未"的结论不作数 —— 2026-12-03 修正。
         (void)VL53L0X_WrByte(dev, 0x00, 0x00);   // SYSTEM__MODE_START = 0（空闲）
+        (void)VL53L0X_WrByte(dev, 0x0B, 0x01);   // 清「新测量就绪」：否则会读到上一次测量留下的就绪位，误判成"完成了"
         vTaskDelay(pdMS_TO_TICKS(2));
         (void)VL53L0X_WrByte(dev, 0x00, 0x01);   // 启动一次测量
         int ready_at = -1, nonzero_at = -1, reads_ok = 0, range_bit0_at = -1, read_fails = 0;
@@ -380,7 +398,8 @@ void TofSensor::EnvironmentProbe(void* devp) {
             }
             if (VL53L0X_RdByte(dev, 0x14, &v14) == VL53L0X_ERROR_NONE) {
                 last14 = v14;
-                if ((v14 & 0x01) && range_bit0_at < 0) range_bit0_at = ms;
+                // 前 5 ms 内的"就绪"不可能是这次测量（预算 ≥ 20 ms），只可能是残留标志 → 不计
+                if ((v14 & 0x01) && range_bit0_at < 0 && ms >= 5) range_bit0_at = ms;
             }
             if (ready_at >= 0) break;
             vTaskDelay(pdMS_TO_TICKS(1));
@@ -393,7 +412,7 @@ void TofSensor::EnvironmentProbe(void* devp) {
                  "0x14 bit0 于 %d ms；末值 0x13=0x%02X 0x14=0x%02X（中断配置 0x0A=0x%02X 掩码 0x60=0x%02X）%s",
                  reads_ok, ready_at, nonzero_at, range_bit0_at, last13, last14, irq_cfg, irq_mask,
                  (ready_at < 0 && range_bit0_at < 0 && reads_ok > 90)
-                     ? " → 两个状态位都不动 = 测量从不完成：查模块 VIN 供电/激光器（读寄存器 OK ≠ 能发激光）"
+                     ? " → 两个状态位都不动 = 测量从不完成（用 tof diag 区分：供电复位 / 模块损坏）"
                      : (ready_at < 0 && range_bit0_at >= 0)
                            ? " → 测量其实完成了，只是中断状态位不符合 ST API 的期望值（0x13&0x07==0x01）→ 软件侧问题"
                            : "");
@@ -780,6 +799,7 @@ TofSensor::TofStatus TofSensor::Status() const {
     s.queue_overflow = overflow_.load();
     s.stalls = stalls_.load();
     s.recover_fails = recover_fails_.load();
+    s.fail_reason = fail_reason_.load();
     s.cal_fallback = cal_fallback_.load();
     {
         const int64_t lf = last_frame_us_.load();

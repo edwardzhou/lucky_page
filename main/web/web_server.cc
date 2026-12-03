@@ -41,6 +41,7 @@
 #include "network/ethernet.h"
 #include "network/net_tuning.h"
 #include "settings.h"
+#include "tof_fail_reason.h"
 #include "wifi/wifi_config.h"
 #include "wifi/wifi_manager.h"
 
@@ -1714,6 +1715,10 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(s, "last_frame_age_ms", (double)st.last_frame_age_ms);
     cJSON_AddNumberToObject(s, "stalls", (double)st.stalls);
     cJSON_AddNumberToObject(s, "recover_fails", (double)st.recover_fails);
+    // 未就绪归因（纯函数 tof_fail_reason：测量中复位/测量不完成/总线/其它），页面 chip 直接显示短语
+    cJSON_AddStringToObject(s, "fail_reason",
+                        TofFailReasonShort(static_cast<TofFailReason>(st.fail_reason)));
+    cJSON_AddStringToObject(s, "fail_detail", TofFailReasonText(static_cast<TofFailReason>(st.fail_reason)));
     cJSON_AddBoolToObject(s, "cal_fallback", st.cal_fallback);
     cJSON_AddNumberToObject(s, "last_sig_mcps", st.last_sig_mcps);
     cJSON_AddNumberToObject(s, "last_amb_mcps", st.last_amb_mcps);

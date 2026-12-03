@@ -49,7 +49,10 @@
   function renderStatus(d){
     const s=(d&&d.status)||{},ready=!!(d&&d.ready);
     const ageMs=num(s.last_frame_age_ms),stalled=ready&&ageMs>1500;   // 与固件 kTofStallUs 同口径
-    $('readyChip').textContent=ready?(s.cal_fallback?'就绪·校准回退⚠':'传感器就绪'):(d&&d.degraded)?'运行中降级':'未就绪';$('readyChip').className='chip'+(ready?'':' warn');
+    // 未就绪时把固件归因（纯函数 tof_fail_reason）直接写进 chip，例如「未就绪·测量中复位·查模块供电」；
+    // 鼠标悬停/长按看完整说明（fail_detail）。老固件没有这两个字段 → 仍显示「未就绪」。
+    const failShort=typeof s.fail_reason==='string'&&s.fail_reason&&s.fail_reason!=='正常'?s.fail_reason:'';
+    $('readyChip').textContent=ready?(s.cal_fallback?'就绪·校准回退⚠':'传感器就绪'):(d&&d.degraded)?'运行中降级':(failShort?'未就绪·'+failShort:'未就绪');$('readyChip').title=(!ready&&typeof s.fail_detail==='string')?s.fail_detail:'';$('readyChip').className='chip'+(ready?'':' warn');
     $('stateChip').textContent=ready?(stalled?'停滞':(s.state||'—')):'—';
     $('stateChip').className='chip'+(stalled?' warn':'');
     $('trigChip').textContent=!!(d&&d.trigger)?'触发抽奖：开':'触发抽奖：关';$('trigChip').className='chip'+(d&&d.trigger?' warn':'');
