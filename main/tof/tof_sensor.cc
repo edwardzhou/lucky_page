@@ -348,25 +348,44 @@ void TofSensor::EnvironmentProbe(void* devp) {
     if (st != VL53L0X_ERROR_NONE) {
         ESP_LOGW(TAG, "环境探针：单次测距失败（错误码 %d，I2C 失败累计 %u）→ 传感器不开始测量，与校准失败同源",
                  static_cast<int>(st), tof_i2c::Errors());
-        // 决定性探针：手动启动一次测量，逐毫秒读 RESULT__INTERRUPT_STATUS(0x54 的高 4 位 = 新测量就绪)，
-        // 100 ms 内若始终为 0 → 测量从未完成 = 激光器/供电问题（数字部分能读寄存器不代表 VCSEL 能点亮）
-        uint8_t go = 0x00;
-        (void)VL53L0X_WrByte(dev, 0x00, go);   // SYSTEM__MODE_START = 0（空闲）
+        // 决定性探针：手动启动一次测量，逐毫秒读 **RESULT__INTERRUPT_STATUS(0x13)** 与
+        // RESULT__RANGE_STATUS(0x14)，看测量到底有没有完成。
+        //   0x13 bit0..2 非 0 = 有新测量（ST API 的 GetMeasurementDataReady 就看它：当 GPIO 配成
+        //   NEW_SAMPLE_READY 时走中断掩码分支，要求 0x13&0x07 == 0x01；否则看 0x14 bit0）；
+        //   0x13 与 0x14 都不动 = 传感器真的没测完（激光器/供电）。
+        //   ⚠ 旧版这里读的是 0x54（读错寄存器），"就绪于从未"的结论不作数 —— 2026-12-03 修正。
+        (void)VL53L0X_WrByte(dev, 0x00, 0x00);   // SYSTEM__MODE_START = 0（空闲）
         vTaskDelay(pdMS_TO_TICKS(2));
-        go = 0x01;
-        (void)VL53L0X_WrByte(dev, 0x00, go);   // 启动（沿用上一次 SetDeviceMode 的单次/连续模式）
-        int ready_at = -1; uint8_t last = 0xFF; int reads_ok = 0;
+        (void)VL53L0X_WrByte(dev, 0x00, 0x01);   // 启动一次测量
+        int ready_at = -1, nonzero_at = -1, reads_ok = 0, range_bit0_at = -1;
+        uint8_t last13 = 0xFF, last14 = 0xFF;
         for (int ms = 0; ms < 100; ++ms) {
-            uint8_t v = 0;
-            if (VL53L0X_RdByte(dev, 0x54, &v) == VL53L0X_ERROR_NONE) { ++reads_ok; last = v; }
-            if ((last & 0x07) != 0) { ready_at = ms; break; }   // bit0..2 = 新测量就绪（非 0）
+            uint8_t v13 = 0, v14 = 0;
+            if (VL53L0X_RdByte(dev, 0x13, &v13) == VL53L0X_ERROR_NONE) {
+                ++reads_ok;
+                last13 = v13;
+                if (v13 && nonzero_at < 0) nonzero_at = ms;
+                if ((v13 & 0x07) != 0 && ready_at < 0) ready_at = ms;
+            }
+            if (VL53L0X_RdByte(dev, 0x14, &v14) == VL53L0X_ERROR_NONE) {
+                last14 = v14;
+                if ((v14 & 0x01) && range_bit0_at < 0) range_bit0_at = ms;
+            }
+            if (ready_at >= 0) break;
             vTaskDelay(pdMS_TO_TICKS(1));
         }
-        char when[24];
-        snprintf(when, sizeof(when), ready_at >= 0 ? "%d ms" : "从未", ready_at);
-        ESP_LOGW(TAG, "环境探针：启动测量后 100 ms 内 RESULT__RANGE_STATUS 读 %d/100 次成功，就绪于 %s，末值 0x%02X%s",
-                 reads_ok, when, last,
-                 ready_at < 0 && reads_ok > 90 ? " → 测量从不完成：查模块 VIN 供电/激光器（读寄存器 OK ≠ 能发激光）" : "");
+        uint8_t irq_cfg = 0, irq_mask = 0;
+        (void)VL53L0X_RdByte(dev, 0x0A, &irq_cfg);      // SYSTEM__INTERRUPT_CONFIG_GPIO
+        (void)VL53L0X_RdByte(dev, 0x60, &irq_mask);     // SYSTEM__INTERRUPT_MASK
+        ESP_LOGW(TAG,
+                 "环境探针：启动测量后 100 ms 内读 0x13 %d/100 次成功 → 就绪位(0x13&0x07)于 %d ms、首个非零于 %d ms；"
+                 "0x14 bit0 于 %d ms；末值 0x13=0x%02X 0x14=0x%02X（中断配置 0x0A=0x%02X 掩码 0x60=0x%02X）%s",
+                 reads_ok, ready_at, nonzero_at, range_bit0_at, last13, last14, irq_cfg, irq_mask,
+                 (ready_at < 0 && range_bit0_at < 0 && reads_ok > 90)
+                     ? " → 两个状态位都不动 = 测量从不完成：查模块 VIN 供电/激光器（读寄存器 OK ≠ 能发激光）"
+                     : (ready_at < 0 && range_bit0_at >= 0)
+                           ? " → 测量其实完成了，只是中断状态位不符合 ST API 的期望值（0x13&0x07==0x01）→ 软件侧问题"
+                           : "");
         (void)VL53L0X_WrByte(dev, 0x00, 0x00);
         (void)VL53L0X_ClearInterruptMask(dev, 0);
         return;

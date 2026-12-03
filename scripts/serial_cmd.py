@@ -25,6 +25,14 @@ import serial
 
 DEFAULT_PORT = os.environ.get("LUCKY_PORT", "/dev/cu.usbmodem144201")
 
+# Windows 控制台默认 GBK：设备日志里有「⚠」等 UTF-8 字符，直接 print 会 UnicodeEncodeError 把整条输出吞掉
+# （真机排障时踩到：脚本抛出 traceback，只剩半页乱码）。强制 stdout/stderr 走 UTF-8。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -42,7 +50,8 @@ def main():
     ser.dtr = False
     ser.rts = False
     # 打开端口本身可能已把芯片带进下载模式 → 硬复位回正常启动
-    subprocess.run(["python3", "-m", "esptool", "--chip", "esp32s3", "-p", args.port,
+    # 用当前解释器而不是写死 "python3"：Windows 上 "python3" 常是应用商店别名（不存在）或另一个没装 esptool 的解释器
+    subprocess.run([sys.executable, "-m", "esptool", "--chip", "esp32s3", "-p", args.port,
                     "--before", "no-reset", "--after", "hard-reset", "run"],
                    capture_output=True)
     time.sleep(args.boot_wait)

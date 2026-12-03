@@ -925,11 +925,77 @@ static void CmdTofScan() {
     }
 }
 
-// tof xshut —— 用 XSHUT（G18）硬复位传感器后再探 0x29：验证 XSHUT 接线/复位有效性
+// tof xchk —— XSHUT 有效性判定（2026-12-03 排查「硬复位自愈无效」时加）
+//
+// 判据只有一个、且不可伪造：**XSHUT 拉低时设备必须从 I2C 总线上消失**。
+//   · 拉低后仍 ACK → XSHUT 没接到模块（或接错脚）→ 驱动里每次自愈的「XSHUT 硬复位」都是空操作，
+//     模块内部一旦卡死只能靠断电（VIN）恢复，这也解释了"每次重试都同样的 -7"。
+//   · 拉低后无应答、释放后重新 ACK → 接线有效，并且刚刚做过一次真正的模块复位（可用来抢救卡死状态）。
+// 保持低电平 220 ms：足够模块电源脚电容放完，等效一次短断电。
+static void CmdTofXshutCheck() {
+    volatile int xshut_pin = TOF_XSHUT_GPIO;
+    if (xshut_pin < 0) {
+        printf("本板未接 TOF XSHUT（TOF_XSHUT_GPIO=-1）\n");
+        return;
+    }
+    if (tof_i2c::Ready()) {
+        printf("I2C 总线被 TOF 驱动占用（正在初始化的窗口内），稍后再试或先重启\n");
+        return;
+    }
+    esp_err_t e = tof_i2c::OpenBus(TOF_I2C_SDA_GPIO, TOF_I2C_SCL_GPIO, TOF_I2C_HZ);
+    if (e != ESP_OK) {
+        printf("建总线失败 %s\n", esp_err_to_name(e));
+        return;
+    }
+    gpio_config_t io = {};
+    io.pin_bit_mask = 1ULL << xshut_pin;
+    io.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&io);
+
+    const bool ack_before = tof_i2c::Probe(TOF_I2C_ADDR) == ESP_OK;
+    printf("① 拉低前：0x%02X %s\n", TOF_I2C_ADDR, ack_before ? "✅ ACK" : "无应答");
+
+    gpio_set_level(static_cast<gpio_num_t>(TOF_XSHUT_GPIO), 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    const bool ack_low = tof_i2c::Probe(TOF_I2C_ADDR) == ESP_OK;
+    printf("② XSHUT(G%d) 低电平 20 ms 后：0x%02X %s\n", (int)TOF_XSHUT_GPIO, TOF_I2C_ADDR,
+           ack_low ? "仍 ACK" : "无应答（符合预期）");
+
+    vTaskDelay(pdMS_TO_TICKS(200));   // 合计低电平 220 ms，等效短断电
+    gpio_set_level(static_cast<gpio_num_t>(TOF_XSHUT_GPIO), 1);
+    vTaskDelay(pdMS_TO_TICKS(10));    // 手册：XSHUT 释放后 ≤1.2 ms 可访问
+    const bool ack_after = tof_i2c::Probe(TOF_I2C_ADDR) == ESP_OK;
+    printf("③ 释放 10 ms 后：0x%02X %s\n", TOF_I2C_ADDR,
+           ack_after ? "✅ ACK（已重新上线）" : "无应答（模块没起来：损坏/供电异常）");
+    if (ack_after) {
+        uint8_t reg = 0xC0, model = 0;
+        i2c_master_dev_handle_t dev = nullptr;
+        if (tof_i2c::AddDevice(TOF_I2C_ADDR, TOF_I2C_HZ, &dev) == ESP_OK) {
+            tof_i2c::WriteRead(dev, &reg, 1, &model, 1);
+            tof_i2c::RemoveDevice(dev);
+        }
+        printf("   型号 0xC0=0x%02X（0xEE=VL53L0X）\n", model);
+    }
+    tof_i2c::CloseBus();
+
+    if (!ack_before) {
+        printf("判定：拉低前就不应答 → 模块没供电/没接线（先查 VIN/GND/SDA/SCL 与 0x29）\n");
+    } else if (ack_low) {
+        printf("判定：⚠ XSHUT 拉低时设备仍在应答 → XSHUT 没接到模块（或接错脚）。\n"
+               "      后果：「XSHUT 硬复位自愈」是空操作，模块卡死后只能拔 USB 断电恢复。\n");
+    } else if (ack_after) {
+        printf("判定：✅ XSHUT 接线有效（拉低即掉线、释放即上线）；刚才已做过一次真正的模块复位，"
+               "等后台重试（≤60 s）或重启看能否就绪。\n");
+    } else {
+        printf("判定：XSHUT 有效但模块复位后没起来 → 供电/模块本身有问题\n");
+    }
+}
+
+// tof xshut —— 用 XSHUT 硬复位传感器后再探 0x29：验证 XSHUT 接线/复位有效性
 static void CmdTofXshut() {
     volatile int xshut_pin = TOF_XSHUT_GPIO;   // volatile：避免 -1 参与常量移位（-Wshift-count-negative）
     if (xshut_pin < 0) {
-        printf("本板未接 TOF XSHUT（TOF_XSHUT_GPIO=-1；S3-ETH 的 G18 是 485 RO，不可用）\n");
+        printf("本板未接 TOF XSHUT（TOF_XSHUT_GPIO=-1）\n");
         return;
     }
     if (tof_i2c::Ready()) {
@@ -961,7 +1027,8 @@ static void CmdTofXshut() {
     }
     tof_i2c::CloseBus();
     printf("结果：0x%02X %s，型号 0x%02X（0xEE=VL53L0X）\n", TOF_I2C_ADDR, ack ? "✅ ACK" : "无应答", model);
-    if (!ack) printf("→ XSHUT 没接到 G18 / 模块供电断 / 模块坏\n");
+    if (!ack) printf("→ XSHUT(G%d) 没接到模块 / 模块供电断 / 模块坏（用 tof xchk 判定 XSHUT 是否有效）\n",
+                     (int)TOF_XSHUT_GPIO);
 }
 
 // tof set <内边界mm> <外边界mm> <确认帧> <冷却ms> [0|1 触发] [合并窗口ms] —— 现场调参（落 NVS，立即生效）
@@ -1012,6 +1079,10 @@ static void CmdTof(const char* arg) {
     TofSensor* tof = Application::GetInstance().tof_sensor();
     if (strncmp(arg, "scan", 4) == 0) {
         CmdTofScan();
+        return;
+    }
+    if (strncmp(arg, "xchk", 4) == 0) {
+        CmdTofXshutCheck();
         return;
     }
     if (strncmp(arg, "xshut", 5) == 0) {
@@ -1134,7 +1205,8 @@ static void CmdTof(const char* arg) {
         printf("  最近帧年龄=未读  停滞自愈=%u 次\n", (unsigned)st.stalls);
     }
     printf("  队列待处理=%d  任务状态=%d（0=运行 1=就绪 2=阻塞 3=挂起 4=已删）\n", st.queue_waiting, st.task_state);
-    printf("  用法: tof stream on|off（真机标定）| tof reset | tof trigger on|off | tof scan | tof simstall（停滞自愈自检）\n");
+    printf("  用法: tof stream on|off（真机标定）| tof reset | tof trigger on|off | tof scan | tof xchk（XSHUT 有效性）"
+           "| tof xshut | tof simstall（停滞自愈自检）\n");
     printf("        tofsim drop|glitch|double|hold（注入模拟帧序列自检计数逻辑，不接模块也能验）\n");
 }
 
@@ -1560,7 +1632,7 @@ static void ProcessLine(char* line) {
                    "netcfg  （网络负载配置 + 内存余量）  wstat  （WiFi 驱动收发/丢包统计）\n"
                    "ir  （红外避障物体计数：状态/统计；ir reset 清零；ir debug on|off 明细）\n"
                    "irsim fast|glitch|gaps|chatter|slow|double|hold  （注入模拟波形自检计数逻辑）\n"
-                   "tof [stream on|off|reset|trigger on|off|scan|simstall]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
+                   "tof [stream on|off|reset|trigger on|off|scan|xchk|xshut|simstall]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
                    "sndplay  sndwin  sndlose  sndtest [Hz] [ms]  sndvol <1-100>\n");
         } else if (strcmp(line, "draw") == 0) CmdDraw();
         else if (strcmp(line, "psample") == 0) CmdPsample();
