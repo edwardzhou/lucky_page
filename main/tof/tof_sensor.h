@@ -17,6 +17,7 @@
 
 #include "boards/board_config.h"   // TOF_I2C_SDA_GPIO / SCL / INT / 参数宏（驱动层只 include 它）
 #include "tof_fall_filter.h"
+#include "tof_link.h"
 #include "tof_stall_watch.h"
 
 /// VL53L0X TOF 落体检测驱动（2026-12-03 重写：单任务轮询状态机，**不再依赖 GPIO 中断**）。
@@ -114,6 +115,11 @@ public:
     /// @return false = 已有诊断在跑 / 驱动未启动
     bool DiagBegin();
     void DiagEnd();
+    /// 消费者（HTTP）取一条消息：**非阻塞**；取不到返回 false。
+    /// 不碰 I2C、不取驱动锁 —— HTTP 与传感器通过这条队列解耦（传感器只写，消费者只读）。
+    bool DrainMessage(TofMsg* out);
+    /// 投递控制命令（HTTP 改参数/清零只投递，不直接调驱动）：非阻塞，队列满返回 false（命令不丢）
+    bool PostCommand(const TofCmd& cmd);
     /// 计数与统计清零（不打断进行中的下落）
     void ResetCounter();
     /// 流式模式：每帧打一行日志、触发强制关闭（读帧本来就是逐帧轮询，这里只切日志/触发开关）
@@ -153,6 +159,9 @@ private:
     void RecoverChip(const char* why);     ///< 原地重新初始化（带退避；不拆任务）
     void MaybeRetry();                     ///< 到点了就再试一次恢复
     void RebaselineAfterOutage(int64_t now_us, int64_t outage_us, bool below);   ///< 断流恢复后按开机基线重新起步
+    void Publish(const TofMsg& m);                    ///< 生产者：写消息队列（满则丢最旧，计 msg_drops）
+    void PublishState();                              ///< 发布就绪/未就绪快照
+    void PublishStatus();                             ///< 发布周期状态快照（参数 + 统计）
     void FeedFrame(int64_t t_us, int mm, bool valid);
     void Tick();
     void OnFilterEvent(const TofFallEvent& ev);
@@ -171,6 +180,8 @@ private:
     }
 
     static constexpr int kQueueLen = 32;        ///< 注入队列（tofsim 一次性推几十帧）
+    static constexpr int kMsgQueueLen = 32;     ///< 消息队列上限：满了丢最旧（drop-oldest）→ 消费者拿到的永远是最新状态
+    static constexpr int kCmdQueueLen = 8;      ///< 命令队列上限：满了拒绝（命令不能悄悄丢）
     static constexpr int kTaskStack = 5120;     ///< 含 ST API 初始化链与诊断（旧值 4096 偏紧）
     static constexpr int kTaskPrio = 5;         ///< 高于主循环(4)
     static constexpr int kPollPeriodMs = 10;    ///< 轮询节拍：20 ms 预算 → 最多 50 fps，10 ms 采样不漏帧
@@ -187,7 +198,9 @@ private:
     TofFallFilter filter_{kDefaults};
     bool filter_inited_ = false;   ///< 只首次构造过滤器：恢复时保留计数/统计
     std::function<void(const TofFallEvent&)> fall_cb_;
-    QueueHandle_t queue_ = nullptr;      ///< 注入帧队列
+    QueueHandle_t queue_ = nullptr;      ///< 注入帧队列（tofsim）
+    QueueHandle_t msg_q_ = nullptr;      ///< **传感器 → 消费者**消息队列（HTTP 只读它；满则丢最旧）
+    QueueHandle_t cmd_q_ = nullptr;      ///< **消费者 → 传感器**命令队列（满则拒绝，不丢命令）
     TaskHandle_t task_ = nullptr;
     SemaphoreHandle_t mutex_ = nullptr;     ///< 状态/过滤器锁（**不长持**：绝不跨 I2C 事务，HTTP 读 Status 不会被初始化卡住）
     SemaphoreHandle_t io_mutex_ = nullptr;  ///< I2C 互斥：任务、控制台重启、诊断共用；递归（InitChip 内部会再进）
@@ -212,6 +225,9 @@ private:
     std::atomic<bool> init_busy_{false};          ///< 初始化/恢复进行中（Start、Restart、任务恢复互斥）
     std::atomic<bool> force_recover_{false};      ///< 外部请求恢复（tof restart / 自检）
     std::atomic<bool> diag_hold_{false};          ///< 诊断占用中：任务跳过所有 I2C（tof diag）
+    std::atomic<uint32_t> msg_drops_{0};          ///< 消息队列满而丢弃的最旧消息数（drop-oldest）
+    int64_t last_pub_frame_us_ = 0;               ///< 帧消息节流（~10 Hz）基准
+    int64_t last_pub_status_us_ = 0;              ///< 状态消息节流（500 ms）基准
     std::atomic<bool> test_stopped_{false};       ///< 自检主动停止测距（等健康检查触发恢复）
     std::atomic<bool> cal_fallback_{false};
     std::atomic<int> fail_reason_{0};

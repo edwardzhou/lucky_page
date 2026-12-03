@@ -41,7 +41,9 @@
 #include "network/ethernet.h"
 #include "network/net_tuning.h"
 #include "settings.h"
+#include "boards/board_config.h"
 #include "tof_fail_reason.h"
+#include "tof_link.h"
 #include "wifi/wifi_config.h"
 #include "wifi/wifi_manager.h"
 
@@ -1653,28 +1655,72 @@ esp_err_t WebServer::IrResetHandler(httpd_req_t* req) {
 
 // ============================ VL53L0X 落体检测（设计 specs/2026-12-02-vl53l0x-tof.md §11）============================
 // GET /api/tof —— 参数（当前生效 + 出厂 + 范围）与实时状态；模块未就绪 ready:false（页面据此提示）
+// ============================================================================
+// TOF 消费者（与传感器解耦）：传感器只往消息队列写，这里只消费
+//   · 不调用 TofSensor::Status()、不碰 I2C、不取驱动锁 → 传感器初始化/恢复/坏掉都不会卡住 HTTP；
+//   · 多个 HTTP 请求之间用一把小锁串行化"消费 + 视图"（httpd 单任务，正常竞争极低）。
+// ============================================================================
+namespace {
+
+TofTelemetry g_tof_tele;
+StaticSemaphore_t g_tof_tele_mutex_buf;
+SemaphoreHandle_t g_tof_tele_mutex = nullptr;
+
+SemaphoreHandle_t TofTeleLock() {
+    if (g_tof_tele_mutex == nullptr) {
+        g_tof_tele_mutex = xSemaphoreCreateMutexStatic(&g_tof_tele_mutex_buf);
+    }
+    return g_tof_tele_mutex;
+}
+
+/// 把队列里**已有**的消息全部消费进本地视图（一次最多 32 条；读不到的留着下次）
+void TofConsumeAll() {
+    TofSensor* tof = Application::GetInstance().tof_sensor();
+    if (tof == nullptr) return;
+    TofMsg batch[32];
+    int n = 0;
+    TofMsg m;
+    while (n < 32 && tof->DrainMessage(&m)) batch[n++] = m;
+    if (n == 0) return;
+    if (xSemaphoreTake(TofTeleLock(), portMAX_DELAY) != pdTRUE) return;
+    for (int i = 0; i < n; ++i) g_tof_tele.Apply(batch[i]);
+    xSemaphoreGive(g_tof_tele_mutex);
+}
+
+TofView TofViewSnapshot() {
+    TofView v;
+    if (xSemaphoreTake(TofTeleLock(), portMAX_DELAY) != pdTRUE) return v;
+    v = g_tof_tele.View();
+    xSemaphoreGive(g_tof_tele_mutex);
+    return v;
+}
+
+}  // namespace
 esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
-    const TofSensor* tof = Application::GetInstance().tof_sensor();
-    const TofSensor::TofStatus st = tof ? tof->Status() : TofSensor::TofStatus{};
-    const TofFallSnapshot& p = st.pass;
+    // 与传感器**彻底解耦**：只消费消息队列（传感器只写），再读本地视图。
+    // 不调 TofSensor::Status()、不碰 I2C、不取驱动锁 → 传感器在初始化/原地恢复/坏掉，本接口都照常立即返回。
+    TofConsumeAll();
+    const TofView v = TofViewSnapshot();
+    const int64_t age_ms = TofTelemetry::FrameAgeMs(v, esp_timer_get_time());
     cJSON* root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);
-    cJSON_AddBoolToObject(root, "ready", st.ready);
-    cJSON_AddBoolToObject(root, "degraded", st.degraded);
-    cJSON_AddNumberToObject(root, "sda", st.sda);
-    cJSON_AddNumberToObject(root, "scl", st.scl);
-    cJSON_AddNumberToObject(root, "pin_int", st.pin_int);
-    cJSON_AddNumberToObject(root, "model_id", st.model_id);
-    cJSON_AddNumberToObject(root, "rev_major", st.rev_major);
-    cJSON_AddNumberToObject(root, "rev_minor", st.rev_minor);
-    cJSON_AddNumberToObject(root, "near_mm", st.params.near_mm);
-    cJSON_AddNumberToObject(root, "threshold_mm", st.params.threshold_mm);
-    cJSON_AddNumberToObject(root, "confirm_frames", st.params.confirm_frames);
-    cJSON_AddNumberToObject(root, "cooldown_ms", st.params.cooldown_ms);
-    cJSON_AddNumberToObject(root, "gap_merge_ms", st.params.gap_merge_ms);
-    cJSON_AddNumberToObject(root, "min_sig_x100", st.params.min_sig_x100);
-    cJSON_AddBoolToObject(root, "trigger", st.params.trigger);
-    cJSON_AddBoolToObject(root, "stream", st.stream);
+    cJSON_AddBoolToObject(root, "ready", v.ready);
+    cJSON_AddBoolToObject(root, "degraded", v.degraded);
+    cJSON_AddNumberToObject(root, "sda", static_cast<int>(TOF_I2C_SDA_GPIO));
+    cJSON_AddNumberToObject(root, "scl", static_cast<int>(TOF_I2C_SCL_GPIO));
+    cJSON_AddNumberToObject(root, "pin_int", static_cast<int>(TOF_INT_GPIO));
+    cJSON_AddNumberToObject(root, "model_id", v.model_id);
+    cJSON_AddNumberToObject(root, "rev_major", v.rev_major);
+    cJSON_AddNumberToObject(root, "rev_minor", v.rev_minor);
+    cJSON_AddNumberToObject(root, "near_mm", v.params.near_mm);
+    cJSON_AddNumberToObject(root, "threshold_mm", v.params.threshold_mm);
+    cJSON_AddNumberToObject(root, "confirm_frames", v.params.confirm_frames);
+    cJSON_AddNumberToObject(root, "cooldown_ms", v.params.cooldown_ms);
+    cJSON_AddNumberToObject(root, "gap_merge_ms", v.params.gap_merge_ms);
+    cJSON_AddNumberToObject(root, "min_sig_x100", v.params.min_sig_x100);
+    cJSON_AddBoolToObject(root, "trigger", v.params.trigger);
+    cJSON_AddBoolToObject(root, "stream", v.stream);
+    // 默认值与取值范围是**编译期常量**：消费者自己算，不从驱动取（解耦的一部分）
     cJSON* defs = cJSON_AddObjectToObject(root, "defaults");
     cJSON_AddNumberToObject(defs, "near_mm", TofSensor::kDefaults.near_mm);
     cJSON_AddNumberToObject(defs, "threshold_mm", TofSensor::kDefaults.threshold_mm);
@@ -1697,43 +1743,39 @@ esp_err_t WebServer::TofGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(range, "min_sig_x100_min", kTofMinSigMinX100);
     cJSON_AddNumberToObject(range, "min_sig_x100_max", kTofMinSigMaxX100);
 
-    cJSON* s = cJSON_AddObjectToObject(root, "status");
-    cJSON_AddStringToObject(s, "state", TofFallStateName(p.state));
-    cJSON_AddNumberToObject(s, "count", (double)p.count);
-    cJSON_AddNumberToObject(s, "passes_ended", (double)p.passes_ended);
-    cJSON_AddNumberToObject(s, "confirm_seen", p.confirm_seen);
-    cJSON_AddNumberToObject(s, "in_fall_frames", (double)p.in_fall_frames);
-    cJSON_AddNumberToObject(s, "glitches", (double)p.glitches);
-    cJSON_AddNumberToObject(s, "suppressed", (double)p.suppressed);
-    cJSON_AddNumberToObject(s, "frames_total", (double)p.frames_total);
-    cJSON_AddNumberToObject(s, "last_mm", st.last_mm);
-    cJSON_AddNumberToObject(s, "last_status", st.last_status);
-    // ⚠ 页面用 status.last_valid 判"有效距离/无目标"：漏掉这个字段会让页面**永远显示无目标**
-    //   （2026-12-02 真机现场：拿着物体也没反应；demo.js mock 有这个字段，所以离线校验是绿的）
-    cJSON_AddBoolToObject(s, "last_valid", st.last_valid);
-    cJSON_AddBoolToObject(s, "last_below", p.last_below);
-    cJSON_AddNumberToObject(s, "last_frame_age_ms", (double)st.last_frame_age_ms);
-    cJSON_AddNumberToObject(s, "stalls", (double)st.stalls);
-    cJSON_AddNumberToObject(s, "recover_fails", (double)st.recover_fails);
-    // 未就绪归因（纯函数 tof_fail_reason：测量中复位/测量不完成/总线/其它），页面 chip 直接显示短语
-    cJSON_AddStringToObject(s, "fail_reason",
-                        TofFailReasonShort(static_cast<TofFailReason>(st.fail_reason)));
-    cJSON_AddStringToObject(s, "fail_detail", TofFailReasonText(static_cast<TofFailReason>(st.fail_reason)));
-    cJSON_AddBoolToObject(s, "cal_fallback", st.cal_fallback);
-    cJSON_AddNumberToObject(s, "last_sig_mcps", st.last_sig_mcps);
-    cJSON_AddNumberToObject(s, "last_amb_mcps", st.last_amb_mcps);
-    cJSON_AddNumberToObject(s, "last_spads", st.last_spads);
-    cJSON_AddNumberToObject(s, "interrupts", (double)st.interrupts);
-    cJSON_AddNumberToObject(s, "i2c_errors", (double)st.i2c_errors);
-    cJSON_AddNumberToObject(s, "i2c_retries", (double)st.i2c_retries);
-    cJSON_AddNumberToObject(s, "queue_overflow", (double)st.queue_overflow);
-    cJSON_AddNumberToObject(s, "int_level", st.int_level);
-    cJSON_AddNumberToObject(s, "stack_high_water", st.stack_high_water);
-    cJSON_AddNumberToObject(s, "last_start_s", p.last_start_us >= 0 ? (double)p.last_start_us / 1e6 : -1);
-    cJSON_AddNumberToObject(s, "last_duration_ms", (double)p.last_duration_us / 1000.0);
-    cJSON_AddNumberToObject(s, "last_first_mm", p.last_first_mm);
-    cJSON_AddNumberToObject(s, "last_min_mm", p.last_min_mm);
-    cJSON_AddNumberToObject(s, "last_frames", p.last_frames);
+    cJSON* st = cJSON_AddObjectToObject(root, "status");
+    cJSON_AddStringToObject(st, "state", TofFallStateName(v.state));
+    cJSON_AddNumberToObject(st, "count", (double)v.count);
+    cJSON_AddNumberToObject(st, "passes_ended", (double)v.passes_ended);
+    cJSON_AddNumberToObject(st, "confirm_seen", (double)v.confirm_seen);
+    cJSON_AddNumberToObject(st, "glitches", (double)v.glitches);
+    cJSON_AddNumberToObject(st, "suppressed", (double)v.suppressed);
+    cJSON_AddNumberToObject(st, "frames_total", (double)v.frames_total);
+    cJSON_AddNumberToObject(st, "last_mm", v.last_mm);
+    cJSON_AddNumberToObject(st, "last_status", v.last_status);
+    // ⚠ 页面用 status.last_valid 判"有效距离/无目标"：漏掉这个字段会让页面永远显示无目标
+    cJSON_AddBoolToObject(st, "last_valid", v.last_valid);
+    cJSON_AddBoolToObject(st, "last_below", v.last_below);
+    cJSON_AddNumberToObject(st, "last_frame_age_ms", (double)age_ms);
+    cJSON_AddNumberToObject(st, "stalls", (double)v.stalls);
+    cJSON_AddNumberToObject(st, "recover_fails", (double)v.recover_fails);
+    cJSON_AddNumberToObject(st, "recoveries", (double)v.recoveries);
+    cJSON_AddStringToObject(st, "fail_reason", TofFailReasonShort(static_cast<TofFailReason>(v.fail_reason)));
+    cJSON_AddStringToObject(st, "fail_detail", TofFailReasonText(static_cast<TofFailReason>(v.fail_reason)));
+    cJSON_AddBoolToObject(st, "cal_fallback", v.cal_fallback);
+    cJSON_AddNumberToObject(st, "last_sig_mcps", v.last_sig_x100 / 100.0);
+    cJSON_AddNumberToObject(st, "last_amb_mcps", v.last_amb_x100 / 100.0);
+    cJSON_AddNumberToObject(st, "last_spads", v.last_spads);
+    cJSON_AddNumberToObject(st, "interrupts", (double)v.ready_hits);
+    cJSON_AddNumberToObject(st, "i2c_errors", (double)v.i2c_errors);
+    cJSON_AddNumberToObject(st, "i2c_retries", (double)v.i2c_retries);
+    cJSON_AddNumberToObject(st, "queue_overflow", (double)v.queue_overflow);
+    cJSON_AddNumberToObject(st, "msg_drops", (double)v.msg_drops);
+    cJSON_AddNumberToObject(st, "last_start_s", v.last_start_us >= 0 ? (double)v.last_start_us / 1e6 : -1);
+    cJSON_AddNumberToObject(st, "last_duration_ms", (double)v.last_duration_us / 1000.0);
+    cJSON_AddNumberToObject(st, "last_first_mm", v.last_first_mm);
+    cJSON_AddNumberToObject(st, "last_min_mm", v.last_min_mm);
+    cJSON_AddNumberToObject(st, "last_frames", v.last_frames);
     return SendJson(req, JsonDump(root));
 }
 
@@ -1813,11 +1855,16 @@ esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
         return "ok";
     });
     if (!ctx->ok) return SendError(req, "写入 NVS 失败：参数未保存", 500);
-    bool applied = false;
-    if (TofSensor* tof = Application::GetInstance().tof_sensor(); tof != nullptr && tof->ready()) {
-        applied = tof->ApplyParams(p);   // 线程安全：过滤器参数立即生效
-        if (!applied) return SendError(req, "参数应用到传感器失败：参数已保存，下次启动生效", 500);
+    // 应用到传感器也走**命令队列**（HTTP 不直接调驱动）：驱动任务消费后立即生效
+    TofSensor* tof = Application::GetInstance().tof_sensor();
+    TofCmd cmd;
+    cmd.kind = static_cast<uint8_t>(TofCmdKind::kApplyParams);
+    cmd.params = p;
+    if (tof == nullptr || !tof->PostCommand(cmd)) {
+        return SendError(req, "TOF 忙（命令队列满）：参数已保存，稍后重试或重启生效", 503);
     }
+    TofConsumeAll();
+    const bool applied = TofViewSnapshot().ready;   // 传感器当前是否就绪（false = 已保存，就绪后由驱动生效）
     cJSON* out = cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "ok", true);
     cJSON_AddNumberToObject(out, "near_mm", p.near_mm);
@@ -1831,11 +1878,14 @@ esp_err_t WebServer::TofPutHandler(httpd_req_t* req) {
     return SendJson(req, JsonDump(out));
 }
 
-// POST /api/tof/reset —— 计数与统计清零（不打断进行中的下落）
+// POST /api/tof/reset —— 计数与统计清零（投递命令给驱动任务；不直接调驱动）
 esp_err_t WebServer::TofResetHandler(httpd_req_t* req) {
     TofSensor* tof = Application::GetInstance().tof_sensor();
-    if (tof == nullptr || !tof->ready()) return SendError(req, "TOF 模块未就绪", 503);
-    tof->ResetCounter();
+    TofCmd cmd;
+    cmd.kind = static_cast<uint8_t>(TofCmdKind::kResetCount);
+    if (tof == nullptr || !tof->PostCommand(cmd)) {
+        return SendError(req, "TOF 忙（命令队列满），稍后重试", 503);
+    }
     return SendJson(req, "{\"ok\":true,\"status\":\"reset\"}");
 }
 

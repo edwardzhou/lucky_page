@@ -131,6 +131,14 @@ void TofSensor::Teardown() {
         vSemaphoreDelete(io_mutex_);
         io_mutex_ = nullptr;
     }
+    if (msg_q_ != nullptr) {
+        vQueueDelete(msg_q_);
+        msg_q_ = nullptr;
+    }
+    if (cmd_q_ != nullptr) {
+        vQueueDelete(cmd_q_);
+        cmd_q_ = nullptr;
+    }
 }
 
 // ============================================================================
@@ -258,6 +266,7 @@ bool TofSensor::InitChip(int64_t deadline_us) {
         fail_reason_.store(static_cast<int>(reason));
         ESP_LOGW(TAG, "未就绪归因：%s", TofFailReasonText(reason));
         (void)VL53L0X_StopMeasurement(dev);
+        PublishState();
         return false;
     }
 
@@ -339,7 +348,9 @@ bool TofSensor::InitChip(int64_t deadline_us) {
     fail_streak_.store(0);
     fail_reason_.store(static_cast<int>(TofFailReason::kOk));
     ready_.store(true);
+    degraded_.store(false);
     state_.store(1);
+    PublishState();
     ESP_LOGI(TAG,
              "TOF 就绪：SDA=G%d SCL=G%d INT=G%d(仅诊断)，型号 0x%02X rev %d.%d，SPAD %u%s，预算 %d µs，"
              "窗口 %d~%d mm，连续 %d 帧，冷却 %d ms，合并窗口 %d ms，触发=%s；开机基线 %s（%d mm）",
@@ -373,7 +384,9 @@ bool TofSensor::Start(const TofFallParams& params) {
     if (mutex_ == nullptr) mutex_ = xSemaphoreCreateRecursiveMutex();
     if (io_mutex_ == nullptr) io_mutex_ = xSemaphoreCreateRecursiveMutex();
     if (queue_ == nullptr) queue_ = xQueueCreate(kQueueLen, sizeof(Edge));
-    if (mutex_ == nullptr || io_mutex_ == nullptr || queue_ == nullptr) {
+    if (msg_q_ == nullptr) msg_q_ = xQueueCreate(kMsgQueueLen, sizeof(TofMsg));
+    if (cmd_q_ == nullptr) cmd_q_ = xQueueCreate(kCmdQueueLen, sizeof(TofCmd));
+    if (mutex_ == nullptr || io_mutex_ == nullptr || queue_ == nullptr || msg_q_ == nullptr || cmd_q_ == nullptr) {
         ESP_LOGW(TAG, "TOF 队列/互斥锁创建失败（内存不足）→ TOF 不可用");
         return false;
     }
@@ -441,6 +454,34 @@ void TofSensor::TaskLoop() {
         Edge e;
         while (queue_ != nullptr && xQueueReceive(queue_, &e, 0) == pdTRUE) {
             if (e.kind == 1) FeedFrame(e.t_us, e.mm, e.valid != 0);
+        }
+        // 消费者（HTTP/串口）投递的命令：在任务上下文里执行，调用方不直接碰驱动
+        if (cmd_q_ != nullptr) {
+            TofCmd c;
+            while (xQueueReceive(cmd_q_, &c, 0) == pdTRUE) {
+                switch (static_cast<TofCmdKind>(c.kind)) {
+                    case TofCmdKind::kApplyParams:
+                        (void)ApplyParams(c.params);
+                        break;
+                    case TofCmdKind::kResetCount:
+                        ResetCounter();
+                        break;
+                    case TofCmdKind::kSetStream:
+                        (void)SetStream(c.on != 0);
+                        break;
+                    case TofCmdKind::kStopRangeTest:
+                        (void)StopRangingForTest();
+                        break;
+                }
+            }
+        }
+        // 周期状态消息（500 ms）：参数/统计/就绪状态，没帧的时候消费者也能拿到最新快照
+        {
+            const int64_t n = esp_timer_get_time();
+            if (n - last_pub_status_us_ >= 500000) {
+                last_pub_status_us_ = n;
+                PublishStatus();
+            }
         }
         if (force_recover_.exchange(false)) {
             RecoverChip("外部请求重启");
@@ -519,6 +560,21 @@ bool TofSensor::ReadOneFrame(int64_t now_us) {
     last_spads_ = d.EffectiveSpadRtnCount;
     Unlock();
     FeedFrame(now_us, mm, valid);
+    // 帧消息：节流到 ~10 Hz（页面 200 ms 轮询，不需要 50 Hz 全量；也避免把消息队列当高速通道）
+    if (now_us - last_pub_frame_us_ >= 100000) {
+        last_pub_frame_us_ = now_us;
+        TofMsg msg;
+        msg.kind = static_cast<uint8_t>(TofMsgKind::kFrame);
+        msg.t_us = now_us;
+        msg.mm = mm;
+        msg.sig_x100 = sig_x100;
+        msg.amb_x100 = static_cast<int32_t>(static_cast<int64_t>(d.AmbientRateRtnMegaCps) * 100 / 65536);
+        msg.last_spads = static_cast<int16_t>(d.EffectiveSpadRtnCount);
+        msg.range_status = d.RangeStatus;
+        if (valid) msg.flags |= kTofFlagValid;
+        if (below) msg.flags |= kTofFlagBelow;
+        Publish(msg);
+    }
     return true;
 }
 
@@ -565,6 +621,7 @@ void TofSensor::RecoverChip(const char* why) {
     const bool was_ready = ready_.exchange(false);
     state_.store(0);
     if (was_ready) degraded_.store(true);
+    PublishState();   // 立刻告诉消费者"我不就绪了"，不等 500 ms 周期
     const int n = recover_streak_.load() + 1;
     const int64_t now = esp_timer_get_time();
     const int64_t last_log = last_recover_log_us_.load();
@@ -638,6 +695,87 @@ void TofSensor::FeedFrame(int64_t t_us, int mm, bool valid) {
     }
 }
 
+
+// ============================================================================
+// 消息/命令（与 HTTP 解耦：传感器只写消息，HTTP 只读消息 + 投递命令）
+// ============================================================================
+bool TofSensor::DrainMessage(TofMsg* out) {
+    if (msg_q_ == nullptr || out == nullptr) return false;
+    return xQueueReceive(msg_q_, out, 0) == pdTRUE;   // 不阻塞、不碰 I2C、不取锁
+}
+
+bool TofSensor::PostCommand(const TofCmd& cmd) {
+    if (cmd_q_ == nullptr) return false;
+    return xQueueSend(cmd_q_, &cmd, 0) == pdTRUE;     // 满了返回 false（命令不能悄悄丢）
+}
+
+void TofSensor::Publish(const TofMsg& m) {
+    if (msg_q_ == nullptr) return;
+    if (xQueueSend(msg_q_, &m, 0) == pdTRUE) return;
+    // 队列有长度上限：满了**自动丢弃最旧的一条**（drop-oldest）→ 消费者读到的永远是最新状态
+    TofMsg drop;
+    (void)xQueueReceive(msg_q_, &drop, 0);
+    msg_drops_.fetch_add(1);
+    if (xQueueSend(msg_q_, &m, 0) != pdTRUE) msg_drops_.fetch_add(1);
+}
+
+void TofSensor::PublishState() {
+    TofMsg m;
+    m.kind = static_cast<uint8_t>(TofMsgKind::kState);
+    m.t_us = esp_timer_get_time();
+    if (ready_.load()) m.flags |= kTofFlagReady;
+    if (degraded_.load()) m.flags |= kTofFlagDegraded;
+    if (cal_fallback_.load()) m.flags |= kTofFlagCalFallback;
+    if (stream_.load()) m.flags |= kTofFlagStream;
+    m.fail_reason = fail_reason_.load();
+    m.model_id = model_id_;
+    m.rev_major = rev_major_;
+    m.rev_minor = rev_minor_;
+    m.params = Params();
+    Publish(m);
+}
+
+void TofSensor::PublishStatus() {
+    TofMsg m;
+    m.kind = static_cast<uint8_t>(TofMsgKind::kStatus);
+    m.t_us = esp_timer_get_time();
+    if (ready_.load()) m.flags |= kTofFlagReady;
+    if (degraded_.load()) m.flags |= kTofFlagDegraded;
+    if (cal_fallback_.load()) m.flags |= kTofFlagCalFallback;
+    if (stream_.load()) m.flags |= kTofFlagStream;
+    m.model_id = model_id_;
+    m.rev_major = rev_major_;
+    m.rev_minor = rev_minor_;
+    m.i2c_errors = static_cast<int32_t>(tof_i2c::Errors());
+    m.i2c_retries = static_cast<int32_t>(tof_i2c::Retries());
+    m.queue_overflow = static_cast<int32_t>(overflow_.load());
+    m.stalls = static_cast<int32_t>(stalls_.load());
+    m.recover_fails = recover_streak_.load();
+    m.recoveries = static_cast<int32_t>(recoveries_.load());
+    m.ready_hits = static_cast<int32_t>(ready_hits_.load());
+    m.msg_drops = static_cast<int32_t>(msg_drops_.load());
+    m.fail_reason = fail_reason_.load();
+    if (mutex_ != nullptr && Lock()) {
+        const TofFallSnapshot snap = filter_.Snapshot();
+        m.state = static_cast<uint8_t>(snap.state);
+        m.count = static_cast<int32_t>(snap.count);
+        m.passes_ended = static_cast<int32_t>(snap.passes_ended);
+        m.glitches = static_cast<int32_t>(snap.glitches);
+        m.suppressed = static_cast<int32_t>(snap.suppressed);
+        m.frames_total = static_cast<int32_t>(snap.frames_total);
+        m.confirm_seen = snap.confirm_seen;
+        m.last_start_us = snap.last_start_us;
+        m.last_duration_us = snap.last_duration_us;
+        m.first_mm = static_cast<int16_t>(snap.last_first_mm);
+        m.min_mm = static_cast<int16_t>(snap.last_min_mm);
+        m.frames_in_fall = static_cast<int16_t>(snap.last_frames);
+        m.params = params_;
+        Unlock();
+    } else {
+        m.params = Params();
+    }
+    Publish(m);
+}
 void TofSensor::Tick() {
     if (!Lock()) return;
     filter_.OnTick(esp_timer_get_time());
@@ -665,6 +803,42 @@ void TofSensor::OnFilterEvent(const TofFallEvent& ev) {
             break;
         default:
             break;
+    }
+    {
+        // 事件消息：计数以 pass_index 为准（ConfirmFall 里与 count 同步 +1）→ 页面闪动不漏
+        TofMsg m;
+        m.t_us = ev.now_us;
+        switch (ev.kind) {
+            case TofFallEvent::Kind::kFallStart:
+                m.kind = static_cast<uint8_t>(TofMsgKind::kFallStart);
+                m.count = static_cast<int32_t>(ev.pass_index);
+                m.state = static_cast<uint8_t>(TofFallState::kInFall);
+                m.first_mm = static_cast<int16_t>(ev.first_mm);
+                m.min_mm = static_cast<int16_t>(ev.min_mm);
+                m.frames_in_fall = static_cast<int16_t>(ev.frames);
+                if (ev.want_trigger) m.flags |= kTofFlagWantTrigger;
+                break;
+            case TofFallEvent::Kind::kFallEnd:
+                m.kind = static_cast<uint8_t>(TofMsgKind::kFallEnd);
+                m.state = static_cast<uint8_t>(TofFallState::kIdle);
+                m.first_mm = static_cast<int16_t>(ev.first_mm);
+                m.min_mm = static_cast<int16_t>(ev.min_mm);
+                m.frames_in_fall = static_cast<int16_t>(ev.frames);
+                m.last_duration_us = ev.duration_us;
+                break;
+            case TofFallEvent::Kind::kGlitch:
+                m.kind = static_cast<uint8_t>(TofMsgKind::kGlitch);
+                m.glitches = static_cast<int32_t>(filter_.Snapshot().glitches);
+                break;
+            case TofFallEvent::Kind::kSuppressedCooldown:
+                m.kind = static_cast<uint8_t>(TofMsgKind::kSuppressed);
+                m.suppressed = static_cast<int32_t>(filter_.Snapshot().suppressed);
+                break;
+            default:
+                m.kind = 0xFF;   // 不发
+                break;
+        }
+        if (m.kind != 0xFF) Publish(m);
     }
     if (fall_cb_) {
         TofFallEvent fwd = ev;
