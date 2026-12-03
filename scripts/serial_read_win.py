@@ -16,7 +16,8 @@ if cmds:
     for c in cmds:
         s.write((c + '\n').encode()); time.sleep(1.5)
     t0 = time.time()
-    while time.time() - t0 < 2:
+    tail = float(os.environ.get('SERIAL_TAIL', '2'))
+    while time.time() - t0 < tail:
         buf += s.read(4096)
 s.close()
 text = buf.decode('utf-8', 'replace')

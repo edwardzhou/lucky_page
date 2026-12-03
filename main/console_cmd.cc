@@ -1398,6 +1398,39 @@ static void CmdIr(const char* arg) {
         printf("IrPass 明细日志（空隙/毛刺）已%s\n", on ? "打开" : "关闭");
         return;
     }
+    if (strncmp(arg, "mon", 3) == 0) {
+        // ir mon [ms]：引脚电平高速采样统计（默认 2000 ms，上限 10000 ms）—— 期间控制台任务忙等
+        int ms = 2000;
+        const char* p = arg + 3;
+        while (*p == ' ') ++p;
+        if (*p) ms = atoi(p);
+        if (ms < 100) ms = 100;
+        if (ms > 10000) ms = 10000;
+        printf("ir mon：%d ms 高速采样中（约 20 kHz）…\n", ms);
+        const IrLevelStats s = ir->Monitor(ms);
+        const int64_t total = s.samples ? s.samples : 1;
+        printf("  采样 %lld 点  遮挡电平占比 %lld.%01lld%%  电平跳变 %lld 次\n", (long long)s.samples,
+               (long long)(s.low_samples * 100 / total), (long long)((s.low_samples * 1000 / total) % 10),
+               (long long)s.transitions);
+        printf("  最长遮挡 %lld.%01lld ms  最长畅通 %lld.%01lld ms%s\n", (long long)(s.longest_low_us / 1000),
+               (long long)((s.longest_low_us % 1000) / 100), (long long)(s.longest_high_us / 1000),
+               (long long)((s.longest_high_us % 1000) / 100),
+               s.open_low_us ? "  ⚠ 结束时仍处于遮挡段" : "");
+        printf("  已结束遮挡段 %lld 个，按宽度分桶：≤0.1ms %lld | ≤0.5ms %lld | ≤2ms %lld | ≤10ms %lld | "
+               "≤100ms %lld | ≤1s %lld | >1s %lld\n",
+               (long long)s.low_pulses, (long long)s.bins[0], (long long)s.bins[1], (long long)s.bins[2],
+               (long long)s.bins[3], (long long)s.bins[4], (long long)s.bins[5], (long long)s.bins[6]);
+        if (s.samples == 0) {
+            printf("  ⚠ 无样本（参数非法）\n");
+        } else if (s.transitions > 0) {
+            printf("  判读：畅通时有跳变 = 线上确实有抖动（万用表看平均值看不出）。集中在 ≤2 ms 桶 → 比较器在阈值附近振荡\n"
+                   "        （灵敏度电位器回退 / 模块 VIN 并 0.1µF+100µF / 远离 WiFi 天线与红外测距模块）；\n"
+                   "        宽窄不一且 >10 ms → 多半是供电跌落（WiFi 发射瞬间）或环境红外源，先换独立电源共地验证。\n");
+        } else {
+            printf("  判读：采样期间电平稳定、无跳变 —— 引脚读数正常；若此时 ir 仍报遮挡，检查模块 OUT 的实际电平。\n");
+        }
+        return;
+    }
     const IrSensor::IrStatus st = ir->Status();
     const IrPassSnapshot& p = st.pass;
     printf("红外避障: GPIO%d 遮挡=%s  最短有效遮挡 %lld µs  空隙合并窗口 %lld ms", (int)IR_OBSTACLE_GPIO,
@@ -1435,7 +1468,7 @@ static void CmdIr(const char* arg) {
         printf("  ⚠ 输入信号异常（边沿率持续 ≥500/s）：此时计数不可信 —— 光束畅通时不应有边沿。\n");
         printf("     检查模块供电/接线；OUT 为开漏输出时加 10kΩ 上拉到 3V3；灵敏度电位器调过头会让比较器一直振荡\n");
     }
-    printf("  用法: ir reset（计数清零）| ir debug on|off（空隙/毛刺明细）\n");
+    printf("  用法: ir reset（计数清零）| ir debug on|off（空隙/毛刺明细）| ir mon [ms]（引脚高速采样统计，默认 2000）\n");
     printf("        irsim fast|glitch|gaps|chatter|slow|double|hold（模拟波形自检，不接模块也能验）\n");
 }
 
@@ -1697,7 +1730,7 @@ static void ProcessLine(char* line) {
                    "ptmpl <json>  pdemo 1|2|3  ptime <epoch>  wifi [scan|set|off]\n"
                    "httptest [GET|POST|PUT|DELETE] [path]  （板内自测 WebServer）\n"
                    "netcfg  （网络负载配置 + 内存余量）  wstat  （WiFi 驱动收发/丢包统计）\n"
-                   "ir  （红外避障物体计数：状态/统计；ir reset 清零；ir debug on|off 明细）\n"
+                   "ir  （红外避障物体计数：状态/统计；ir reset 清零；ir debug on|off 明细；ir mon [ms] 引脚高速采样）\n"
                    "irsim fast|glitch|gaps|chatter|slow|double|hold  （注入模拟波形自检计数逻辑）\n"
                    "tof [stream on|off|reset|restart|trigger on|off|scan|diag|xchk|xshut|simstall]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
                    "sndplay  sndwin  sndlose  sndtest [Hz] [ms]  sndvol <1-100>\n");

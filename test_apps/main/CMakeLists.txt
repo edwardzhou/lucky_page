@@ -53,6 +53,7 @@ set(MAIN_SOURCES
     "${MAIN_DIR}/storage/sd_card.cc"
     "${MAIN_DIR}/reset_gesture.cc"
     "${MAIN_DIR}/ir_pass_counter.cc"    # 红外避障物体经过计数纯逻辑（驱动层 ir/ir_sensor 不上宿主）
+    "${MAIN_DIR}/ir_level_stats.cc"     # 红外引脚高速采样统计纯逻辑（串口 ir mon；上片上单测 + 主机 host_test.ps1）
     "${MAIN_DIR}/tof_fall_filter.cc"    # VL53L0X 落体检测纯逻辑（驱动层 tof/tof_sensor + ST API 不上宿主）
     "${MAIN_DIR}/tof_stall_watch.cc"    # VL53L0X 静默停滞判据纯逻辑（看门狗门限，上片上单测）
     "${MAIN_DIR}/tof_fail_reason.cc"    # VL53L0X 启动失败归因纯函数（测量中复位/测量不完成/总线，上片上单测）

@@ -68,6 +68,38 @@ I (99091) IrPass: 物体 #12 结束：经过 35.1 ms … 计数 = 12
 **验证方法**：拔掉 485 后复位，看 `IrPass` 是否还有风暴；`ir` 看边沿率应接近 0，手遮一下计数 +1。
 若仍不稳，**G17/G16 现在完全空闲且无任何板载驱动**，把红外改接 G17 只需改 `IR_OBSTACLE_GPIO` 一行。
 
+## 追加：`ir mon [ms]` 引脚高速采样统计 + G18 干净了的结论（同日稍后）
+
+**现象**：用户拔掉 485 模块、万用表量得 OUT 畅通 3.10 V / 遮挡 0.12 V 且 G18 与之一致，但 `ir` 仍报
+「电平=0 + 边沿率 147/s + 长短不一的假经过（35 ms ~ 8 s）」。万用表只看平均值，`ir` 的边沿率又因风暴保护
+关中断而低估 —— 两边证据打架，无法归因。
+
+**修法**：新增串口 `ir mon [ms]`（默认 2000，上限 10000）：在控制台任务里忙等采样（≈20 kHz），统计
+遮挡电平占比 / 跳变次数 / 最长遮挡、畅通 / 已结束遮挡段按宽度分桶（≤0.1/0.5/2/10/100/1000 ms/>1 s）/
+结束时是否仍在遮挡段，并按结果给判读提示。
+- 纯逻辑 `main/ir_level_stats.{h,cc}`（`IrLevelStatsAccum`），**6 项单测** `test_apps/main/test_ir_level_stats.cc`；
+  已加入片上单测宿主 CMake 列表（**跑片上前须 `reconfigure`，铁律 21**；本次只在主机跑）。
+- 驱动 `IrSensor::Monitor(ms, period_us)`（硬件采样）；`main/CMakeLists.txt` 登记 `ir_level_stats.cc`。
+- **主机侧 TDD 工具**：`test_apps/host_test.ps1` + `test_apps/host_shim/`（Unity 垫片 `-include` 强制先包含、
+  守卫名与真 Unity 相同 → 真 unity.h 被跳过；`lucky_test.h` 把 TEST 桥接成 TEST_CASE，垫片只需提供 TEST_CASE）。
+  用法：`powershell -NoProfile -ExecutionPolicy Bypass -File test_apps/host_test.ps1 <test名> <被测源...>`。
+  ⚠ .ps1 必须纯 ASCII（PowerShell 5.1 把无 BOM UTF-8 当 GBK）。
+
+**验证证据**（S3-ETH 真机，冷启动后）：
+```
+I (1004) IrPass: 红外避障模块就绪：GPIO18 … 当前电平=1（畅通）
+ir mon：4000 ms 高速采样中…
+  采样 75967 点  遮挡电平占比 0.0%  电平跳变 0 次
+  最长遮挡 0.0 ms  最长畅通 3798.3 ms
+计数器=0  原始边沿=0  风暴 0 次
+```
+→ **G18 现在完全干净**。回看时间线：开机风暴（5 s、6.3 s…）与假经过都出现在 485 模块还插着的时段；
+拔掉后的一次 `ir` 仍报 147/s，应是拔线/量电压过程中的触碰，随后冷启动至今 0 边沿。
+**结论：此前的噪声源就是 485 模块的 RO（DMX 关闭后 DE 不再恒高）**，与设计预判一致；模块与 G18 本身无问题。
+
+**本次踩的坑（工具侧，已修）**：① PowerShell 调脚本传 `ir mon 3000` 没加引号 → 被当成 3 条命令
+（`ir` / `mon` / `3000`），表现为"ir 打印状态 + 两条未知命令"，差点误判成固件分发行有 bug —— 带参数的串口命令必须
+整体引号；② `[IO.File]::ReadAllText` + `Substring(IndexOf(..))` 替换把文件尾部一起吃掉（铁律 1 的又一例）。
 ## 工具备注
 
 - 本机（Windows）USB-Serial-JTAG：pyserial 的 DTR/RTS 复位序列**不能**复位芯片（uptime 连续）；

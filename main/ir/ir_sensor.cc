@@ -2,6 +2,7 @@
 
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"   // esp_rom_delay_us（Monitor 的微秒级采样忙等）
 #include "esp_timer.h"
 
 #define TAG IrSensor::kLogTag
@@ -384,6 +385,17 @@ IrSensor::IrStatus IrSensor::Status() const {
             static_cast<unsigned>(uxTaskGetStackHighWaterMark(task_)) * sizeof(StackType_t);
     }
     return st;
+}
+
+IrLevelStats IrSensor::Monitor(int duration_ms, int period_us) const {
+    IrLevelStatsAccum acc(period_us);
+    if (!ready_.load() || duration_ms <= 0 || period_us <= 0) return acc.Finish();
+    const int64_t t_end = esp_timer_get_time() + (int64_t)duration_ms * 1000;
+    while (esp_timer_get_time() < t_end) {
+        acc.Feed(gpio_get_level(IR_OBSTACLE_GPIO) == IR_OBSTACLE_BLOCKED_LEVEL);
+        esp_rom_delay_us((uint32_t)period_us);
+    }
+    return acc.Finish();
 }
 
 void IrSensor::ResetCounter() {

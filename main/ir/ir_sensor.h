@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 
 #include "boards/board_config.h"   // IR_OBSTACLE_GPIO / IR_MIN_BLOCK_US / IR_GAP_MERGE_US（驱动层只 include 它）
+#include "ir_level_stats.h"
 #include "ir_pass_counter.h"
 
 /// 红外避障模块驱动：GPIO 双沿中断 → 微秒时间戳 → 队列 → 专属任务喂 `IrPassCounter`。
@@ -65,6 +66,12 @@ public:
 
     /// 线程安全的状态快照（控制台任务调用）
     IrStatus Status() const;
+
+    /// 引脚电平高速采样统计（串口 `ir mon` 用）：在调用任务里忙等采样 `duration_ms` 毫秒，
+    /// 每个样本间隔约 `period_us`。期间中断/状态机照常运行（不受影响）。
+    /// 用途：把「线上真在抖」与「读数/判定问题」分开 —— 万用表只看平均值。
+    /// @return 未就绪时 `samples == 0`
+    IrLevelStats Monitor(int duration_ms, int period_us = 50) const;
 
     /// 计数与统计清零（不打断进行中的经过）
     void ResetCounter();

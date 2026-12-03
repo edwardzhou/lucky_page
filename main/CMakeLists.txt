@@ -42,6 +42,7 @@ idf_component_register(
         "button_gate.cc"
         "reset_gesture.cc"
         "ir_pass_counter.cc"
+        "ir_level_stats.cc"
         "tof_fall_filter.cc"
         "tof_stall_watch.cc"
         "tof_fail_reason.cc"
