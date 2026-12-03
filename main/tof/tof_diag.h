@@ -13,4 +13,10 @@ namespace tof_diag {
 /// 跑一遍完整诊断并把结论打到串口。总线正被 TOF 驱动占用 → 打一行提示后立即返回。
 void Run();
 
+/// 验证 GPIO38（INT）中断通路：把 INT 配成下降沿中断并装 ISR 计数，同时读数据就绪寄存器 + 清中断，
+/// 比较「ISR 收到的边沿数」与「清掉的帧数」，最后按结果给出结论。
+/// 调用前**必须**已 `TofSensor::DiagBegin()`（暂停驱动 I2C 并持住 I/O 锁），结束后由调用方 `DiagEnd()`。
+/// @param duration_ms 采样时长（有效范围 500~15000，建议 3000）
+void RunIntTest(int duration_ms);
+
 }  // namespace tof_diag

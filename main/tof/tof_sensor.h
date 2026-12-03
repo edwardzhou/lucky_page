@@ -184,7 +184,7 @@ private:
     static constexpr int kCmdQueueLen = 8;      ///< 命令队列上限：满了拒绝（命令不能悄悄丢）
     static constexpr int kTaskStack = 5120;     ///< 含 ST API 初始化链与诊断（旧值 4096 偏紧）
     static constexpr int kTaskPrio = 5;         ///< 高于主循环(4)
-    static constexpr int kPollPeriodMs = 10;    ///< 轮询节拍：20 ms 预算 → 最多 50 fps，10 ms 采样不漏帧
+    static constexpr int kPollPeriodMs = 20;    ///< 轮询节拍（用户 2026-12-03 定为 20 ms）：与测量预算同量级，别超过它
     static constexpr int64_t kStallUs = 1500 * 1000;          ///< 健康检查：1.5 s 无帧 = 停滞
     static constexpr int64_t kOutageRebaselineUs = 300 * 1000; ///< 断流 >300 ms 后恢复 → 重新基线（不计数）
     static constexpr int kFailStreakBusReset = 3;   ///< 连续读失败 3 次 → 总线复位

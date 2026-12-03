@@ -13,12 +13,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <atomic>
 #include <memory>
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -250,6 +252,13 @@ void SpeedLabel(uint32_t hz, char* out, size_t cap) {
     else snprintf(out, cap, "%.1f kHz", static_cast<double>(hz) / 1000.0);
 }
 
+
+// ---------- INT 通路验证用：ISR 只做计数（不在 ISR 里取时间/打日志） ----------
+std::atomic<uint32_t> s_int_edges{0};
+void IRAM_ATTR IntEdgeIsr(void* arg) {
+    (void)arg;
+    s_int_edges.fetch_add(1, std::memory_order_relaxed);
+}
 }  // namespace
 
 void Run() {
@@ -444,6 +453,240 @@ void Run() {
         printf("· 芯片：✗ 不复位、总线也通，但测量从不完成（PerformRefCalibration=%d）→ 模块内部测距核心故障，换模块。\n",
                cal_code);
     }
+}
+
+
+// ============================================================================
+// GPIO38（INT）中断通路验证（串口 `tof int [ms]`；调用前驱动已 DiagBegin 暂停）
+//
+// 判据（可测、不靠猜）：
+//   · 芯片在连续测距时，每完成一次测量 → INT 脚拉低（NEW_MEASURE_READY，低有效）；
+//     主机清中断（0x0B=0x01/0x00）后 → INT 回高；下一次测量完成 → 再一个**下降沿**。
+//   · 所以：装下降沿 ISR 收到的**边沿数** 应当 ≈ 读到并清掉的**帧数**。
+//   边沿数正常 = GPIO38 这条线真的能把中断送进 ESP32（接线/极性/模块 INT 配置都对）。
+// ============================================================================
+void RunIntTest(int duration_ms) {
+    if (duration_ms < 500) duration_ms = 500;
+    if (duration_ms > 15000) duration_ms = 15000;
+    const auto pin = static_cast<gpio_num_t>(TOF_INT_GPIO);
+    printf("==== TOF INT 验证（GPIO%d，采样 %d ms）====\n", static_cast<int>(TOF_INT_GPIO), duration_ms);
+    printf("说明：驱动已被暂停（DiagBegin），本测试独占 I2C；ISR 只计数，读帧/清中断在任务里做\n");
+
+    // ① 先把 INT 配成普通输入，看看当前电平（空闲应高；低 = 正有"新测量就绪"未清）
+    gpio_config_t io = {};
+    io.pin_bit_mask = 1ULL << TOF_INT_GPIO;
+    io.mode = GPIO_MODE_INPUT;
+    io.pull_up_en = GPIO_PULLUP_ENABLE;
+    io.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io.intr_type = GPIO_INTR_DISABLE;
+    (void)gpio_config(&io);
+    int low = 0;
+    for (int i = 0; i < 100; ++i) {
+        if (gpio_get_level(pin) == 0) ++low;
+        esp_rom_delay_us(1000);
+    }
+    printf("① 初始电平：100 次采样里低 %d 次（INT 低有效：空闲高；低=有一次中断没被清）\n", low);
+
+    // ② 装下降沿中断（ISR 只做 ++）
+    const esp_err_t srv = gpio_install_isr_service(0);
+    if (srv != ESP_OK && srv != ESP_ERR_INVALID_STATE) {
+        printf("② gpio_install_isr_service 失败：%s → 无法验证中断\n", esp_err_to_name(srv));
+        return;
+    }
+    s_int_edges.store(0);
+    (void)gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);
+    if (gpio_isr_handler_add(pin, IntEdgeIsr, nullptr) != ESP_OK) {
+        printf("② gpio_isr_handler_add 失败 → 无法验证中断\n");
+        (void)gpio_set_intr_type(pin, GPIO_INTR_DISABLE);
+        return;
+    }
+    (void)gpio_intr_enable(pin);
+    printf("② 已装下降沿中断（GPIO_INTR_NEGEDGE）\n");
+
+    // ②b 先自测 ESP32 这一侧（与模块无关）：G38 是开漏输入，INT 也是开漏 ——
+    //    把 G38 临时当**开漏输出**自拉几个下降沿，验证「引脚 → GPIO 矩阵 → ISR」整条路是通的。
+    //    模块 INT 同为开漏，推低不会与它打架（两边都拉低），推高只是释放。
+    gpio_config_t od = {};
+    od.pin_bit_mask = 1ULL << TOF_INT_GPIO;
+    od.mode = GPIO_MODE_INPUT_OUTPUT_OD;   // 输出同时保留输入（否则读不到自己拉的电平、也收不到中断）
+    od.pull_up_en = GPIO_PULLUP_ENABLE;
+    od.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    od.intr_type = GPIO_INTR_DISABLE;
+    (void)gpio_config(&od);
+    (void)gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);   // gpio_config 会把中断关掉，这里重新开
+    (void)gpio_intr_enable(pin);
+    const uint32_t self0 = s_int_edges.load();
+    for (int i = 0; i < 5; ++i) {
+        (void)gpio_set_level(pin, 0);
+        esp_rom_delay_us(3000);
+        (void)gpio_set_level(pin, 1);
+        esp_rom_delay_us(3000);
+    }
+    const int self_edges = static_cast<int>(s_int_edges.load() - self0);
+    printf("②b ESP32 侧自测（开漏自拉 5 个下降沿）：ISR 收到 %d 个 → %s\n", self_edges,
+           self_edges >= 4 ? "✅ 引脚 + ISR 通路正常（问题只可能在模块/接线上）"
+                           : "⚠ ISR 没收到（GPIO 矩阵/中断服务异常，不是模块问题）");
+    // 还原成输入 + 重新开下降沿中断
+    (void)gpio_config(&io);
+    (void)gpio_set_intr_type(pin, GPIO_INTR_NEGEDGE);
+
+    // ③ 设备句柄（总线上已有驱动建好的总线；诊断只加/删设备）
+    i2c_master_dev_handle_t dev = nullptr;
+    if (tof_i2c::AddDevice(TOF_I2C_ADDR, TOF_I2C_HZ, &dev) != ESP_OK) {
+        printf("③ 建 I2C 设备句柄失败：0x%02X 不应答（模块没起来）→ 无法验证中断\n",
+               static_cast<unsigned>(TOF_I2C_ADDR));
+        (void)gpio_isr_handler_remove(pin);
+        (void)gpio_set_intr_type(pin, GPIO_INTR_DISABLE);
+        return;
+    }
+
+    uint8_t mode = 0xFF, irq_cfg = 0xFF, int_status = 0xFF;
+    (void)RawRead(dev, 0x00, &mode);
+    (void)RawRead(dev, 0x0A, &irq_cfg);
+    (void)RawRead(dev, 0x13, &int_status);
+    printf("③ 芯片：0x00(模式)=0x%02X 0x0A(中断配置)=0x%02X 0x13(中断状态)=0x%02X\n",
+           static_cast<unsigned>(mode), static_cast<unsigned>(irq_cfg), static_cast<unsigned>(int_status));
+    printf("   （NEW_MEASURE_READY 时 0x0A 低 3 位应为 0x04；0x13 低 3 位非 0 = 有数据就绪）\n");
+
+    // ④ 保证芯片在连续测距：若是上电默认状态（驱动没初始化成功过）先走最小初始化链；
+    //    已配置过就先清中断等一次就绪；等不到再主动启动连续测距。
+    std::unique_ptr<VL53L0X_Dev_t> sd;
+    bool inited_here = false;
+    if ((irq_cfg & 0x07) != 0x04) {
+        auto d = std::make_unique<VL53L0X_Dev_t>();
+        d->I2cDevAddr = TOF_I2C_ADDR;
+        d->i2c = dev;
+        d->comms_speed_khz = static_cast<uint16_t>(TOF_I2C_HZ / 1000);
+        VL53L0X_DeviceInfo_t info{};
+        const VL53L0X_Error e0 = VL53L0X_DataInit(d.get());
+        const VL53L0X_Error e1 = (e0 == VL53L0X_ERROR_NONE) ? VL53L0X_GetDeviceInfo(d.get(), &info) : e0;
+        const VL53L0X_Error e2 = (e1 == VL53L0X_ERROR_NONE) ? VL53L0X_StaticInit(d.get()) : e1;
+        const VL53L0X_Error e3 = (e2 == VL53L0X_ERROR_NONE)
+                                     ? VL53L0X_SetMeasurementTimingBudgetMicroSeconds(d.get(), TOF_TIMING_BUDGET_US)
+                                     : e2;
+        const VL53L0X_Error e4 =
+            (e3 == VL53L0X_ERROR_NONE)
+                ? VL53L0X_SetGpioConfig(d.get(), 0, VL53L0X_DEVICEMODE_CONTINUOUS_RANGING,
+                                        VL53L0X_GPIOFUNCTIONALITY_NEW_MEASURE_READY, VL53L0X_INTERRUPTPOLARITY_LOW)
+                : e3;
+        printf("④b 芯片是未初始化状态 → 跑最小初始化链：DataInit=%d GetDeviceInfo=%d(型号 0x%02X) "
+               "StaticInit=%d TimingBudget=%d GpioConfig=%d\n",
+               static_cast<int>(e0), static_cast<int>(e1), static_cast<unsigned>(info.ProductType),
+               static_cast<int>(e2), static_cast<int>(e3), static_cast<int>(e4));
+        if (e4 == VL53L0X_ERROR_NONE) {
+            inited_here = true;
+            sd = std::move(d);
+            (void)VL53L0X_SetDeviceMode(sd.get(), VL53L0X_DEVICEMODE_CONTINUOUS_RANGING);
+            (void)VL53L0X_StartMeasurement(sd.get());
+            esp_rom_delay_us(50000);
+        } else {
+            printf("   ⚠ 初始化没走通 → 这次测不出模块 INT（先按 `tof diag` 结论修硬件）\n");
+        }
+    }
+
+    const auto clear_int = [dev]() {
+        (void)RawWrite(dev, 0x0B, 0x01);
+        (void)RawWrite(dev, 0x0B, 0x00);
+    };
+    bool started_here = false;
+    clear_int();
+    bool ready_now = false;
+    for (int i = 0; i < 150 && !ready_now; ++i) {
+        uint8_t v = 0;
+        if (RawRead(dev, 0x13, &v) == ESP_OK && (v & 0x07) != 0) ready_now = true;
+        else esp_rom_delay_us(2000);
+    }
+    if (!ready_now) {
+        (void)RawWrite(dev, 0x00, 0x00);
+        clear_int();
+        (void)RawWrite(dev, 0x00, 0x01);   // 0x00=0x01 连续测距
+        started_here = true;
+        printf("④ 芯片当前没在测距 → 已写 0x00=0x01 启动（诊断结束会停掉并交还驱动）\n");
+        esp_rom_delay_us(30000);
+        clear_int();
+    } else {
+        printf("④ 芯片正在连续测距（0x13 已报数据就绪）\n");
+    }
+
+    // ⑤ 采样：每 1 ms 看一次 ISR 计数（记录边沿间隔），读到数据就绪就清中断
+    const int64_t t0 = esp_timer_get_time();
+    const int64_t dur_us = static_cast<int64_t>(duration_ms) * 1000;
+    uint32_t last_edges = s_int_edges.load();
+    uint32_t edges = 0, frames = 0, clear_errs = 0;
+    int intervals[64] = {};
+    int n_int = 0;
+    int64_t last_edge_us = 0;
+    int level_low = 0, level_n = 0;
+    while ((esp_timer_get_time() - t0) < dur_us) {
+        if (gpio_get_level(pin) == 0) ++level_low;
+        ++level_n;
+        const uint32_t e = s_int_edges.load();
+        if (e != last_edges) {
+            const int64_t now_us = esp_timer_get_time();
+            if (last_edge_us != 0 && n_int < 64) {
+                intervals[n_int++] = static_cast<int>((now_us - last_edge_us) / 1000);
+            }
+            last_edge_us = now_us;
+            edges += e - last_edges;
+            last_edges = e;
+        }
+        uint8_t v = 0;
+        if (RawRead(dev, 0x13, &v) == ESP_OK && (v & 0x07) != 0) {
+            ++frames;
+            (void)RawWrite(dev, 0x0B, 0x01);
+            if (RawWrite(dev, 0x0B, 0x00) != ESP_OK) ++clear_errs;
+        }
+        esp_rom_delay_us(1000);
+    }
+    edges += s_int_edges.load() - last_edges;   // 收尾：最后一批边沿
+    const int64_t elapsed_ms = (esp_timer_get_time() - t0) / 1000;
+
+    int min_ms = 0, max_ms = 0, sum_ms = 0;
+    for (int i = 0; i < n_int; ++i) {
+        if (i == 0 || intervals[i] < min_ms) min_ms = intervals[i];
+        if (i == 0 || intervals[i] > max_ms) max_ms = intervals[i];
+        sum_ms += intervals[i];
+    }
+    const double avg_ms = n_int > 0 ? static_cast<double>(sum_ms) / n_int : 0.0;
+    const double hz = elapsed_ms > 0 ? static_cast<double>(edges) * 1000.0 / elapsed_ms : 0.0;
+
+    printf("⑤ 采样 %lld ms：ISR 下降沿 %u 个、读到并清掉的帧 %u 个、清中断失败 %u 次\n",
+           static_cast<long long>(elapsed_ms), static_cast<unsigned>(edges), static_cast<unsigned>(frames),
+           static_cast<unsigned>(clear_errs));
+    printf("   INT 采样低电平比例 %d/%d；边沿间隔 %d 段：最小 %d ms / 平均 %.1f ms / 最大 %d ms → 约 %.1f Hz\n",
+           level_low, level_n, n_int, min_ms, avg_ms, max_ms, hz);
+
+    // ⑥ 结论
+    printf("==== 结论 ====\n");
+    if (edges >= 3 && frames >= 3 && edges * 2 >= frames && frames * 2 >= edges) {
+        printf("· GPIO%d 中断通路：✅ 正常 —— 收到 %u 个下降沿，与清掉的 %u 帧匹配（≈%.1f Hz），"
+               "说明模块 INT 真的送到了 G%d\n",
+               static_cast<int>(TOF_INT_GPIO), static_cast<unsigned>(edges), static_cast<unsigned>(frames), hz,
+               static_cast<int>(TOF_INT_GPIO));
+    } else if (edges == 0 && frames > 0) {
+        printf("· GPIO%d 中断通路：⚠ 帧读得到、但一个下降沿都没有 —— INT 线没接到 G%d / 模块 INT 未配置"
+               "（0x0A=0x%02X，低 3 位应为 0x04）/ 极性不是低有效 / 引脚接错\n",
+               static_cast<int>(TOF_INT_GPIO), static_cast<int>(TOF_INT_GPIO), static_cast<unsigned>(irq_cfg));
+    } else if (edges > 0 && frames == 0) {
+        printf("· 有中断沿但读不到数据就绪 → 0x13/清中断异常，先跑 `tof diag` 看芯片是否在测量中复位\n");
+    } else {
+        printf("· 中断与帧都没有：芯片没在测距（多半是模块复位/未供电）→ 先按 tof diag 结论修硬件，再复测 INT\n");
+    }
+
+    // ⑦ 还原：删 ISR、INT 还原成"只做诊断电平的输入"、停掉测试启动的测距、删设备句柄
+    (void)gpio_isr_handler_remove(pin);
+    (void)gpio_set_intr_type(pin, GPIO_INTR_DISABLE);
+    gpio_config_t restore = {};
+    restore.pin_bit_mask = 1ULL << TOF_INT_GPIO;
+    restore.mode = GPIO_MODE_INPUT;
+    restore.pull_up_en = GPIO_PULLUP_ENABLE;
+    restore.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    restore.intr_type = GPIO_INTR_DISABLE;
+    (void)gpio_config(&restore);
+    if (inited_here && sd) (void)VL53L0X_StopMeasurement(sd.get());
+    if (started_here) (void)RawWrite(dev, 0x00, 0x00);
+    tof_i2c::RemoveDevice(dev);
+    printf("⑦ 已还原：ISR 已删、INT 恢复成诊断输入%s\n", started_here ? "、测试启动的测距已停止" : "");
 }
 
 }  // namespace tof_diag

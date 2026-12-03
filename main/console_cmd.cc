@@ -1121,6 +1121,24 @@ static void CmdTof(const char* arg) {
         t->DiagEnd();
         return;
     }
+    if (strncmp(arg, "int", 3) == 0 && (arg[3] == 0 || arg[3] == ' ')) {
+        // `tof int [ms]`：验证 G38（INT）中断通路 —— 装下降沿 ISR 计数 + 读帧清中断，比较两者
+        TofSensor* t = Application::GetInstance().tof_sensor();
+        if (t == nullptr) {
+            printf("TOF 未启动（看启动日志 TofFall）\n");
+            return;
+        }
+        int ms = 3000;
+        const int v = atoi(arg + 4);
+        if (v > 0) ms = v;
+        if (!t->DiagBegin()) {
+            printf("TOF 诊断占用失败（已有诊断在跑 / 驱动未启动）\n");
+            return;
+        }
+        tof_diag::RunIntTest(ms);
+        t->DiagEnd();
+        return;
+    }
     if (strncmp(arg, "xshut", 5) == 0) {
         CmdTofXshut();
         return;
@@ -1253,7 +1271,7 @@ static void CmdTof(const char* arg) {
         printf("  最近帧年龄=未读  停滞自愈=%u 次\n", (unsigned)st.stalls);
     }
     printf("  队列待处理=%d  任务状态=%d（0=运行 1=就绪 2=阻塞 3=挂起 4=已删）\n", st.queue_waiting, st.task_state);
-    printf("  用法: tof stream on|off（真机标定）| tof reset | tof trigger on|off | tof scan | tof xchk（XSHUT 有效性）"
+    printf("  用法: tof stream on|off（真机标定）| tof reset | tof trigger on|off | tof scan | tof xchk（XSHUT 有效性）| tof int [ms]（GPIO38 中断通路验证）"
            "| tof xshut | tof simstall（停滞自愈自检）\n");
     printf("        tofsim drop|glitch|double|hold（注入模拟帧序列自检计数逻辑，不接模块也能验）\n");
 }
