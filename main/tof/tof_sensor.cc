@@ -295,12 +295,20 @@ bool TofSensor::Start(const TofFallParams& params) {
     impl_->measuring = true;
 
     // ⑤ 基线帧：等第一帧完成读一次。开机时已有物体在区内 → 过滤器记为序号 0（不计数），离开后才计新的一次
-    vTaskDelay(pdMS_TO_TICKS(kBootFrameWaitMs));
+    //
+    // ⚠ 基线帧同时是「就绪的验收」：GPIO1（新测量就绪，低有效）必须在 kBootFirstFrameTimeoutMs 内拉低。
+    // 2026-12-03 真机：芯片被复位/不测距时初始化链仍可能"走完"，旧实现只打一句「基线帧读取失败」就宣布就绪，
+    // 1.5 s 后被停滞看门狗打回「降级」→ 页面在"就绪/降级"之间来回跳、永远没有一帧。现在首帧不来 = 不就绪。
+    bool int_dropped = false;
+    for (int ms = 0; ms < kBootFirstFrameTimeoutMs && !int_dropped; ++ms) {
+        int_dropped = gpio_get_level(TOF_INT_GPIO) == 0;
+        if (!int_dropped) vTaskDelay(pdMS_TO_TICKS(1));
+    }
     bool below0 = false;
-    {
+    VL53L0X_Error s2 = int_dropped ? VL53L0X_ERROR_NONE : VL53L0X_ERROR_TIME_OUT;
+    if (int_dropped) {
         VL53L0X_RangingMeasurementData_t d{};
-        VL53L0X_Error s2 = VL53L0X_GetRangingMeasurementData(dev, &d);
-        if (s2 == VL53L0X_ERROR_NONE) s2 = VL53L0X_ClearInterruptMask(dev, 0);
+        s2 = VL53L0X_GetRangingMeasurementData(dev, &d);
         if (s2 == VL53L0X_ERROR_NONE) {
             const int mm0 = static_cast<int>(d.RangeMilliMeter);
             // 与 ReadFrame 同一口径：状态 0 + 量程内 + 回波 ≥ 门限才算"看到"（纯函数 TofFrameTrusted）
@@ -315,9 +323,24 @@ bool TofSensor::Start(const TofFallParams& params) {
             last_amb_ = static_cast<float>(d.AmbientRateRtnMegaCps) / 65536.0f;
             last_spads_ = d.EffectiveSpadRtnCount;
             Unlock();
-        } else {
-            ESP_LOGW(TAG, "基线帧读取失败（错误码 %d），按畅通起步", static_cast<int>(s2));
         }
+        s2 = (s2 == VL53L0X_ERROR_NONE) ? VL53L0X_ClearInterruptMask(dev, 0) : s2;
+    }
+    if (s2 != VL53L0X_ERROR_NONE) {
+        // 首帧没来 / 读不到：不能算就绪。归因后直接失败（纯函数 TofClassifyStartFailure，口径与初始化失败一致）
+        uint8_t irq_cfg = 0xFF, reg_tuning = 0xFF;
+        const bool read_ok =
+            VL53L0X_RdByte(dev, 0x0A, &irq_cfg) == VL53L0X_ERROR_NONE &&
+            VL53L0X_RdByte(dev, 0x24, &reg_tuning) == VL53L0X_ERROR_NONE;
+        const TofFailReason reason =
+            TofClassifyStartFailure(true, static_cast<int>(s2), read_ok, irq_cfg, reg_tuning);
+        fail_reason_.store(static_cast<int>(reason));
+        ESP_LOGW(TAG, "首帧验收失败（GPIO1 %s；错误码 %d）→ 不宣布就绪。归因：%s",
+                 int_dropped ? "已拉低但读不到数据" : "始终没拉低 = 芯片不测距", static_cast<int>(s2),
+                 TofFailReasonText(reason));
+        VL53L0X_StopMeasurement(dev);
+        Teardown();
+        return false;
     }
     {
         Lock();

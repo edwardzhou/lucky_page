@@ -157,7 +157,9 @@ private:
     static constexpr int kWatchStack = 3072;   ///< 监督任务只做时间比较与日志，栈需求小
     static constexpr int kTaskPrio = 5;      ///< 高于主循环(4)：边沿处理不被抽奖期间的主线程挡住
     static constexpr int kMaxI2cFailStreak = 5;  ///< 连续 I2C 失败 ≥5 → 降级
-    static constexpr int kBootFrameWaitMs = 60;  ///< 启动后等第一帧完成再读基线（20 ms 预算 × 3）
+    /// 启动后等首帧（GPIO1 拉低）的上限：20 ms 预算 × 若干倍。超时 = 芯片不测距 → **不宣布就绪**并归因
+    /// （2026-12-03 真机：旧的固定等 60 ms + "读不到按畅通起步"会让不测距的芯片先"就绪"再被看门狗打回"降级"）
+    static constexpr int kBootFirstFrameTimeoutMs = 400;
     /// 两次真实「测量就绪」的间隔不可能小于时序预算（20 ms）→ 距上次读开始不足此值的 ISR 沿一定是毛刺。
     /// 取 预算 − 2 ms：一次 ST API 读帧的 I2C 总时长 ≈ 14 ms，读完瞬间耦合出的毛刺落在 ~14~16 ms，
     /// 而真实的下一次就绪 ≥ 21 ms（预算 + 开销）—— 15 ms 的闸门真机实测挡不住（仍 70 fps 自持）。
