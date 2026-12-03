@@ -1461,11 +1461,15 @@ static void CmdIr(const char* arg) {
     }
     printf("  毛刺(已忽略)=%lld  原始边沿(累计)=%lld\n", (long long)p.glitches,
            (long long)st.raw_edges);
-    printf("  近 1 秒边沿率=%lld/s（畅通时应接近 0）  信号风暴(已暂停中断)=%lld 次  队列溢出=%lld%s\n",
-           (long long)st.edge_rate, (long long)st.storms, (long long)st.queue_overflow,
-           st.queue_overflow ? "（>0：任务被卡）" : "");
+    printf("  近 1 秒边沿率=%lld/s（畅通时应接近 0）  队列溢出=%lld%s%s\n", (long long)st.edge_rate,
+           (long long)st.queue_overflow, st.queue_overflow ? "（>0：任务被卡）" : "",
+           st.polling ? "  ◆ 轮询跟踪中（线路在抖：物体边缘属正常，线路安静 ≥20 ms 后自动回到中断）" : "");
+    printf("  抖动切换轮询=%lld 次（=边沿过密次数；物体边缘的比较器抖动属正常，不计入异常）\n",
+           (long long)st.storms);
+    printf("  轮询回调=%lld 次  退出=%lld 次  定时器启动失败=%lld 次%s\n", (long long)st.poll_cbs,
+           (long long)st.poll_exits, (long long)st.poll_start_errs, st.polling ? "  [当前轮询中]" : "");
     if (st.noisy) {
-        printf("  ⚠ 输入信号异常（边沿率持续 ≥500/s）：此时计数不可信 —— 光束畅通时不应有边沿。\n");
+        printf("  ⚠ 输入信号异常（边沿率持续 ≥500/s，或抖动 ≥5 s 没有一次畅通）：此时计数不可信。\n");
         printf("     检查模块供电/接线；OUT 为开漏输出时加 10kΩ 上拉到 3V3；灵敏度电位器调过头会让比较器一直振荡\n");
     }
     printf("  用法: ir reset（计数清零）| ir debug on|off（空隙/毛刺明细）| ir mon [ms]（引脚高速采样统计，默认 2000）\n");

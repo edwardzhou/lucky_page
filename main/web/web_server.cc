@@ -1575,6 +1575,7 @@ esp_err_t WebServer::IrGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(s, "edge_rate", (double)st.edge_rate);
     cJSON_AddBoolToObject(s, "noisy", st.noisy);
     cJSON_AddNumberToObject(s, "storms", (double)st.storms);
+    cJSON_AddBoolToObject(s, "polling", st.polling);   // 2026-12-03：处于抖动轮询跟踪（边沿过密不再关中断退避）
     cJSON_AddNumberToObject(s, "glitches", (double)p.glitches);
     // 时长一律毫秒（浮点）；开始时刻为开机秒
     cJSON_AddNumberToObject(s, "last_start_s", p.last_start_us >= 0 ? (double)p.last_start_us / 1e6 : -1);

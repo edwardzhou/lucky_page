@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 
 #include "boards/board_config.h"   // IR_OBSTACLE_GPIO / IR_MIN_BLOCK_US / IR_GAP_MERGE_US（驱动层只 include 它）
+#include "ir_chatter_filter.h"
 #include "ir_level_stats.h"
 #include "ir_pass_counter.h"
 
@@ -39,7 +40,11 @@ public:
         int64_t raw_edges = 0;           ///< ISR 看到的边沿总数（异常增长 = 比较器抖动/干扰）
         int64_t edge_rate = 0;           ///< 近 1 秒边沿率（畅通时应接近 0）
         bool noisy = false;              ///< 边沿率持续 ≥ 500/s：输入悬浮/模块未供电/比较器振荡
-        int64_t storms = 0;              ///< 边沿风暴次数（每次暂停该脚中断 20~200 ms 退避）
+        int64_t storms = 0;              ///< 抖动进入轮询跟踪的次数（物体边缘/干扰都会触发；2026-12-03 起不再关中断退避）
+        bool polling = false;            ///< 当前处于轮询跟踪模式（线路在抖；空闲时为中断模式）
+        int64_t poll_cbs = 0;            ///< 轮询回调累计次数（诊断：>0 说明轮询真的在跑）
+        int64_t poll_exits = 0;          ///< 轮询退出次数（诊断）
+        int64_t poll_start_errs = 0;     ///< 轮询定时器启动失败次数（诊断；应恒为 0）
         int64_t queue_overflow = 0;      ///< 队列满而丢弃的事件数（>0 说明任务被卡）
         unsigned stack_high_water = 0;   ///< 任务栈历史最低余量（字节）
     };
@@ -94,29 +99,33 @@ private:
 
     static void IRAM_ATTR Isr(void* arg);
     static void TaskEntry(void* arg);
-    static void StormReenable(void* arg);   // 风暴退避到期（esp_timer 任务上下文）
+    static void PollCb(void* arg);        // 抖动轮询（esp_timer 任务上下文；1 ms 周期）
     void TaskLoop();
     void Handle(const Edge& e);          // 喂状态机（加锁）
     void Tick();                          // 到期检查（加锁）
     void SampleEdgeRate();                // 每秒一次：边沿率 + 噪声判定（任务上下文）
     void Log(const IrPassEvent& ev);      // 事件 → 中文日志（状态机回调，持有锁时被调）
     bool LevelBlocked() const;
+    bool PollingLocked() const;         // 当前是否处于抖动轮询跟踪（线程安全）
     void Teardown();
 
     static constexpr int kQueueLen = 32;
     static constexpr int kTaskStack = 4096;
     static constexpr int kTaskPrio = 5;   // 高于主循环(4)：边缘处理不被抽奖期间的主线程挡住
 
-    // ---- 输入信号风暴保护（真机：悬浮/振荡的输入脚可产生 24~38 kHz 边沿，白耗 ~20% CPU）----
-    // ISR 里 kStormWindowUs 窗口内 ≥ kStormWindowEdges 个沿 → 判为风暴：关该脚中断 kStormBlankMs，
-    // 到期再开并重读电平。风暴连续发生则时长翻倍（上限 kStormBlankMaxMs），安静 ≥2 s 回到起点。
-    // 正常物体不可能触发：最短真遮挡 1 ms，其两沿间隔 ≥ 1000 µs；15 kHz 持续 10 ms 只有坏掉的输入才有。
+    // ---- 输入"边沿过密"→ 切 1 ms 轮询跟踪（specs/2026-12-03-ir-chatter-poll.md）----
+    // ISR 里 kStormWindowUs 窗口内 ≥ kStormWindowEdges 个沿 → 判为线路在抖：关该脚**边沿中断**、
+    // 启动 1 ms 周期轮询（PollCb），用 IrChatterFilter 把忽低忽高归纳成确定的遮挡/畅通。
+    // ⚠ 2026-12-03 之前是"关中断退避 20~200 ms"—— 真机：真实物体边缘同样会让 LM393 在阈值附近振荡，
+    //   手扫 10 s、33 个真实遮挡段、计数 0（退避窗口把整段遮挡吞了）。所以抖动时**不能丢事件**，只能换采样方式。
     static constexpr int64_t kStormWindowUs = 10000;
     static constexpr uint32_t kStormWindowEdges = 150;
-    static constexpr uint32_t kStormBlankMinMs = 20;
-    static constexpr uint32_t kStormBlankMaxMs = 200;
-    static constexpr uint32_t kStormQuietMs = 2000;
-    /// 边沿率连续 3 秒 ≥ 此值 → 判"输入异常"（告警 + ir 显示）
+    static constexpr uint64_t kPollPeriodUs = 1000;        // 轮询周期
+    static constexpr int64_t kClearConfirmUs = 3000;       // 连续高 ≥3 ms 才确认畅通（抖动空隙实测 ≤0.5 ms）
+    static constexpr int64_t kQuietExitUs = 20000;         // 连续畅通 ≥20 ms → 退出轮询、回到中断模式
+    /// 轮询中这么久没有一次"确认畅通" → 判"输入异常"（真悬浮脚永远不会有 3 ms 高；真物体不会 5 s 不畅通）
+    static constexpr int64_t kNoisyPollUs = 5000000;
+    /// 中断模式下边沿率连续 3 秒 ≥ 此值 → 判"输入异常"（告警 + ir 显示）
     static constexpr int64_t kNoisyEdgeRate = 500;
     static_assert(kStormWindowEdges * 1000000 / kStormWindowUs >= 10000,
                   "风暴判定门限不应低于 10 kHz：正常物体最短遮挡 1 ms，两沿间隔 ≥ 1000 µs");
@@ -125,22 +134,24 @@ private:
     QueueHandle_t queue_ = nullptr;
     TaskHandle_t task_ = nullptr;
     SemaphoreHandle_t mutex_ = nullptr;
-    esp_timer_handle_t storm_timer_ = nullptr;
+    esp_timer_handle_t poll_timer_ = nullptr;   // 1 ms 周期；抖动时启动、quiet 时停止
+    IrChatterFilter filter_{kClearConfirmUs, kQuietExitUs};   // 仅在 mutex_ 内访问
+    bool polling_ = false;                    // 仅在 mutex_ 内访问
+    std::atomic<uint32_t> poll_cbs_{0};         // 诊断计数
+    std::atomic<uint32_t> poll_exits_{0};
+    std::atomic<uint32_t> poll_start_errs_{0};
     bool handler_added_ = false;      ///< 中断已注册（回收时才需要 remove）
     std::atomic<bool> ready_{false};
     std::atomic<bool> injecting_{false};
     std::atomic<uint32_t> raw_edges_{0};
     std::atomic<uint32_t> overflow_{0};
     std::atomic<uint32_t> storms_{0};
-    std::atomic<uint32_t> storm_ms_{0};      ///< 最近一次风暴时刻（开机 ms）
-    std::atomic<uint32_t> blank_ms_{kStormBlankMinMs};
     std::atomic<int64_t> edge_rate_{0};
     std::atomic<bool> noisy_{false};
     int64_t win_start_us_ = 0;       ///< 仅 ISR 读写（风暴窗口）
     uint32_t win_edges_ = 0;         ///< 仅 ISR 读写
     int64_t rate_last_us_ = 0;       ///< 仅 IR 任务读写
     int64_t rate_last_edges_ = 0;    ///< 仅 IR 任务读写
-    uint32_t rate_last_storms_ = 0;  ///< 仅 IR 任务读写
     int noisy_cnt_ = 0;              ///< 仅 IR 任务读写
 };
 

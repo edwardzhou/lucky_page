@@ -33,15 +33,16 @@ void IRAM_ATTR IrSensor::Isr(void* arg) {
     if (++self->win_edges_ >= kStormWindowEdges) {
         self->win_edges_ = 0;
         self->win_start_us_ = now;
-        self->storm_ms_.store(static_cast<uint32_t>(now / 1000), std::memory_order_relaxed);
         self->storms_.fetch_add(1, std::memory_order_relaxed);
-        // 两个调用都可在 ISR 里用；定时器已在跑时 start_once 返回 INVALID_STATE，忽略即可
+        // 线路在抖（物体边缘的比较器振荡 / 悬浮输入）：关边沿中断、切 1 ms 轮询跟踪（PollCb）。
+        // esp_timer_start_periodic 可在 ISR 调用；已在跑时返回 INVALID_STATE，忽略即可。
         gpio_intr_disable(IR_OBSTACLE_GPIO);
-        esp_timer_start_once(self->storm_timer_,
-                             static_cast<uint64_t>(self->blank_ms_.load()) * 1000);
-        // 关中断前补一个"畅通"沿：否则最后一个噪声低沿会把状态机留在"待确认"，关中断期间没有清除沿，
-        // 1 ms 后 tick 按"仍遮挡"确认 —— 真机踩到：每次风暴反而造出一个时长=关中断时长的假计数。
-        // 风暴下线路绝大部分时间是高（上拉），按"畅通"收尾最接近真相；至多产生一个毛刺。
+        if (esp_timer_start_periodic(self->poll_timer_, kPollPeriodUs) != ESP_OK &&
+            esp_timer_is_active(self->poll_timer_) == false) {
+            self->poll_start_errs_.fetch_add(1, std::memory_order_relaxed);   // 诊断：启动失败且未在跑
+        }
+        // 关中断前补一个"畅通"沿：否则最后一个低沿会把状态机留在"待确认"，轮询沿到来前 tick 按"仍遮挡"
+        // 确认（真机踩到：每次风暴反而造出一个假计数）。轮询 1 ms 内会把真实电平补回去，至多一个毛刺/空隙。
         Edge bail{now, 0};
         BaseType_t woken = pdFALSE;
         (void)xQueueSendFromISR(self->queue_, &bail, &woken);
@@ -59,6 +60,14 @@ void IRAM_ATTR IrSensor::Isr(void* arg) {
         self->overflow_.fetch_add(1, std::memory_order_relaxed);
     }
     if (woken == pdTRUE) portYIELD_FROM_ISR();
+}
+
+bool IrSensor::PollingLocked() const {
+    if (mutex_ == nullptr) return false;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool p = polling_;
+    xSemaphoreGive(mutex_);
+    return p;
 }
 
 bool IrSensor::LevelBlocked() const {
@@ -98,14 +107,14 @@ bool IrSensor::Start(const IrPassParams& params) {
         Teardown();
         return false;
     }
-    // 风暴退避定时器（一次性；由 ISR 启动）
+    // 抖动轮询定时器（1 ms 周期；由 ISR 在"边沿过密"时启动、PollCb 在 quiet 时停止）
     esp_timer_create_args_t timer_args = {};
-    timer_args.callback = &IrSensor::StormReenable;
+    timer_args.callback = &IrSensor::PollCb;
     timer_args.arg = this;
     timer_args.dispatch_method = ESP_TIMER_TASK;
-    timer_args.name = "ir_storm";
-    if (esp_timer_create(&timer_args, &storm_timer_) != ESP_OK) {
-        ESP_LOGW(TAG, "风暴退避定时器创建失败（红外计数不可用）");
+    timer_args.name = "ir_poll";
+    if (esp_timer_create(&timer_args, &poll_timer_) != ESP_OK) {
+        ESP_LOGW(TAG, "抖动轮询定时器创建失败（红外计数不可用）");
         Teardown();
         return false;
     }
@@ -164,10 +173,10 @@ void IrSensor::Teardown() {
         gpio_isr_handler_remove(IR_OBSTACLE_GPIO);
         handler_added_ = false;
     }
-    if (storm_timer_ != nullptr) {
-        esp_timer_stop(storm_timer_);
-        esp_timer_delete(storm_timer_);
-        storm_timer_ = nullptr;
+    if (poll_timer_ != nullptr) {
+        esp_timer_stop(poll_timer_);
+        esp_timer_delete(poll_timer_);
+        poll_timer_ = nullptr;
     }
     if (queue_ != nullptr) {
         vQueueDelete(queue_);
@@ -182,40 +191,56 @@ void IrSensor::Teardown() {
 IrSensor::~IrSensor() { Teardown(); }
 
 // ============================================================================
-// 风暴退避到期（esp_timer 任务）：重开中断 + 重读电平 + 退避时长调整 + 限频告警
+// 抖动轮询（esp_timer 任务，1 ms 周期）：线路在抖时不关中断等死，而是把忽低忽高归纳成
+// 确定的遮挡/畅通喂给同一个状态机；线路安静（连续畅通 ≥20 ms）后退出、回到中断模式。
 // ============================================================================
-void IrSensor::StormReenable(void* arg) {
+void IrSensor::PollCb(void* arg) {
     auto* self = static_cast<IrSensor*>(arg);
-    if (self->storm_timer_ == nullptr) return;          // 已回收
-    if (self->injecting_.load()) return;                // 自检进行中：由 EndInjection 恢复
-    // 退避：距上次风暴 < 2 s（风暴连续发生）→ 时长翻倍（上限）；安静够了 → 回到起点
-    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
-    uint32_t blank = self->blank_ms_.load();
-    if (now_ms - self->storm_ms_.load() < kStormQuietMs) {
-        // 上限 200 ms（真机踩到：160*2=320 超过了上限 —— 翻倍后要再钳一次）
-        blank = blank >= kStormBlankMaxMs ? kStormBlankMaxMs
-                                          : (blank * 2 > kStormBlankMaxMs ? kStormBlankMaxMs : blank * 2);
-    } else {
-        blank = kStormBlankMinMs;
+    if (self->poll_timer_ == nullptr || !self->ready_.load()) return;   // 已回收
+    if (self->injecting_.load()) return;                                // 自检进行中：由 EndInjection 恢复
+    self->poll_cbs_.fetch_add(1, std::memory_order_relaxed);
+    const int64_t now = esp_timer_get_time();
+    bool entered = false;
+    IrChatterFilter::Out out{false, false, false};
+    {
+        xSemaphoreTake(self->mutex_, portMAX_DELAY);
+        if (!self->polling_) {
+            self->polling_ = true;
+            self->filter_.Reset(now);          // ISR 已补了"畅通"沿：按畅通起步
+            entered = true;
+        }
+        out = self->filter_.OnSample(self->LevelBlocked(), now);
+        // 输入异常判定：轮询中 5 s 没有一次"确认畅通"（真悬浮脚永远不会有 3 ms 高）
+        const bool noisy = (now - self->filter_.last_clear_us()) >= kNoisyPollUs;
+        xSemaphoreGive(self->mutex_);
+        if (noisy && !self->noisy_.load()) {
+            self->noisy_.store(true);
+            self->noisy_cnt_ = 0;
+            ESP_LOGW(TAG,
+                     "GPIO%d 输入信号异常：线路持续抖动 ≥5 s 没有一次 3 ms 畅通。此时计数不可信 —— "
+                     "引脚悬浮/模块未供电/比较器一直振荡？检查模块供电与接线；OUT 为开漏输出时加 10kΩ 上拉到 3V3",
+                     (int)IR_OBSTACLE_GPIO);
+        } else if (self->noisy_.load() && out.clear_confirmed) {
+            self->noisy_.store(false);
+            self->noisy_cnt_ = 0;
+            ESP_LOGI(TAG, "GPIO%d 输入信号恢复正常（已确认畅通）", (int)IR_OBSTACLE_GPIO);
+        }
+        if (out.quiet) self->polling_ = false;   // 退出轮询（锁内改；下面锁外停定时器/开中断）
     }
-    self->blank_ms_.store(blank);
-    if (self->injecting_.load()) return;                // 再查一次：上面几步期间可能已进入自检
-    gpio_intr_enable(IR_OBSTACLE_GPIO);
-    // 暂停期间漏掉的电平变化：读一次当前电平补上（同电平重复在四个状态里都是空操作）
-    const Edge sync{esp_timer_get_time(),
-                    static_cast<uint8_t>(self->LevelBlocked() ? 1 : 0)};
-    xQueueSend(self->queue_, &sync, 0);
-    // 限频告警：前 3 次每次、之后每 50 次一条（持续风暴时约每 1~10 秒一条，不刷屏）
+    // 进入轮询是正常事件（物体边缘抖动）：INFO 且限频，不报"检查供电/接线"
     const uint32_t n = self->storms_.load();
-    if (n <= 3 || n % 50 == 0) {
-        ESP_LOGW(TAG,
-                 "GPIO%d 输入信号异常：边沿过密（第 %u 次风暴），已暂停该脚中断 %u ms。"
-                 "畅通时不应有边沿 —— 检查模块供电/接线；OUT 为开漏输出时加 10kΩ 上拉到 3V3；"
-                 "灵敏度电位器调过头会让比较器一直振荡",
-                 (int)IR_OBSTACLE_GPIO, n, blank);
+    if (entered && (n <= 3 || n % 100 == 0)) {
+        ESP_LOGI(TAG, "GPIO%d 边沿过密 → 切换 1 ms 轮询跟踪（第 %u 次；物体边缘抖动属正常，线路安静后自动回到中断）",
+                 (int)IR_OBSTACLE_GPIO, n);
+    }
+    const Edge e{now, static_cast<uint8_t>(out.blocked ? 1 : 0)};
+    if (xQueueSend(self->queue_, &e, 0) != pdTRUE) self->overflow_.fetch_add(1, std::memory_order_relaxed);
+    if (out.quiet && !self->injecting_.load() && self->handler_added_) {
+        esp_timer_stop(self->poll_timer_);
+        gpio_intr_enable(IR_OBSTACLE_GPIO);
+        self->poll_exits_.fetch_add(1, std::memory_order_relaxed);
     }
 }
-
 // ============================================================================
 // 任务：队列 → 状态机；到期 → 状态机；每秒 → 边沿率
 // ============================================================================
@@ -244,13 +269,11 @@ void IrSensor::SampleEdgeRate() {
     if (dt < 1000000) return;
     const int64_t rate = (raw_edges_.load() - rate_last_edges_) * 1000000 / dt;
     edge_rate_.store(rate);
-    // 风暴保护会把边沿率压到几百/s（低于门限）—— 但只要这一秒发生过风暴，输入就是坏的
-    const uint32_t storms_now = storms_.load();
-    const bool storming = storms_now != rate_last_storms_;
-    rate_last_storms_ = storms_now;
+    // 只看中断模式下的边沿率：2026-12-03 起"边沿过密"会切到轮询跟踪（物体边缘抖动属正常），
+    // 轮询中的输入异常由 PollCb 按"5 s 没有一次确认畅通"判定，这里不再把进入轮询算作异常
     rate_last_us_ = now;
     rate_last_edges_ = raw_edges_.load();
-    noisy_cnt_ = (rate >= kNoisyEdgeRate || storming) ? noisy_cnt_ + 1 : 0;
+    noisy_cnt_ = (rate >= kNoisyEdgeRate) ? noisy_cnt_ + 1 : 0;
     if (noisy_cnt_ >= 3 && !noisy_.load()) {
         noisy_.store(true);
         ESP_LOGW(TAG,
@@ -258,7 +281,7 @@ void IrSensor::SampleEdgeRate() {
                  "此时计数不可信 —— 引脚悬浮/模块未供电/比较器振荡？检查模块供电与接线；"
                  "OUT 为开漏输出时加 10kΩ 上拉到 3V3（串口 ir 看实时边沿率）",
                  (int)IR_OBSTACLE_GPIO, (long long)rate);
-    } else if (noisy_.load() && rate < 100 && !storming) {
+    } else if (noisy_.load() && rate < 100 && !PollingLocked()) {
         noisy_.store(false);
         noisy_cnt_ = 0;
         ESP_LOGI(TAG, "GPIO%d 输入信号恢复正常（边沿率 %lld/s）", (int)IR_OBSTACLE_GPIO,
@@ -278,7 +301,16 @@ void IrSensor::TaskLoop() {
         // ② 丢过事件 → 状态机里的"当前电平"可能已过期 → 重读一次
         //   （同电平重复事件在四个状态里都是空操作，所以这一步永远安全）
         if (overflow_.exchange(0, std::memory_order_relaxed) != 0) {
-            const Edge sync{esp_timer_get_time(), static_cast<uint8_t>(LevelBlocked() ? 1 : 0)};
+            // 轮询跟踪中读过滤器状态而不是原始电平（原始电平在抖，直接灌进状态机会被当毛刺/空隙）
+            bool blocked;
+            if (PollingLocked()) {
+                xSemaphoreTake(mutex_, portMAX_DELAY);
+                blocked = filter_.blocked();
+                xSemaphoreGive(mutex_);
+            } else {
+                blocked = LevelBlocked();
+            }
+            const Edge sync{esp_timer_get_time(), static_cast<uint8_t>(blocked ? 1 : 0)};
             Handle(sync);
         }
 
@@ -371,6 +403,10 @@ IrSensor::IrStatus IrSensor::Status() const {
     st.edge_rate = edge_rate_.load();
     st.noisy = noisy_.load();
     st.storms = storms_.load();
+    st.polling = PollingLocked();
+    st.poll_cbs = poll_cbs_.load();
+    st.poll_exits = poll_exits_.load();
+    st.poll_start_errs = poll_start_errs_.load();
     st.queue_overflow = overflow_.load();
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
@@ -440,10 +476,12 @@ bool IrSensor::BeginInjection() {
     injecting_.store(true);                        // 先置位：之后到期的风暴退避不再重开中断
     vTaskDelay(pdMS_TO_TICKS(5));                  // 让**已在途**的退避回调先跑完（真机踩到：它在我们关中断之后又把中断打开，噪声漏进自检区间）
     gpio_intr_disable(IR_OBSTACLE_GPIO);           // 暂停真实中断：自检只看注入的波形
+    if (poll_timer_ != nullptr) esp_timer_stop(poll_timer_);   // 轮询跟踪也停：自检期间不采样真实电平
     vTaskDelay(pdMS_TO_TICKS(2));                  // 让已在途的沿被任务消费完
     xQueueReset(queue_);                           // 丢掉积压的真实沿
     xSemaphoreTake(mutex_, portMAX_DELAY);
     counter_.SyncInitial(esp_timer_get_time(), false);   // 从"畅通"起步；计数保留
+    polling_ = false;
     xSemaphoreGive(mutex_);
     return true;
 }
@@ -453,7 +491,7 @@ void IrSensor::EndInjection() {
     vTaskDelay(pdMS_TO_TICKS(5));                  // 让注入的尾沿先被消费
     injecting_.store(false);
     if (handler_added_) gpio_intr_enable(IR_OBSTACLE_GPIO);
-    // 重读一次真实电平（若正处于风暴退避，定时器到期还会再同步一次，无害）
+    // 重读一次真实电平（若线路仍在抖，ISR 会再次切到轮询跟踪）
     const Edge sync{esp_timer_get_time(), static_cast<uint8_t>(LevelBlocked() ? 1 : 0)};
     xQueueSend(queue_, &sync, 0);
 }
