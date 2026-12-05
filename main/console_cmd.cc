@@ -1438,10 +1438,13 @@ static void CmdIr(const char* arg) {
            (long long)(st.gap_merge_us / 1000));
     const IrDetectParams dp = ir->DetectParams();
     if (IrAllParamsCheck(dp) != IrAllParamIssue::kOk || dp.min_block_us != IR_MIN_BLOCK_US ||
-        dp.gap_merge_us != IR_GAP_MERGE_US) {
+        dp.gap_merge_us != IR_GAP_MERGE_US || dp.cooldown_us != IR_COOLDOWN_US) {
         printf("（已自定义；网页「红外计数」或 PUT /api/ir 可改）");
     }
     printf("\n");
+    printf("  计数冷却 %lld ms%s（出厂 %lld ms）  冷却抑制=%lld（冷却期内的新经过，不计数）\n",
+           (long long)(st.cooldown_us / 1000), st.cooldown_us == 0 ? "（关闭）" : "",
+           (long long)(IrSensor::kDetectDefaults.cooldown_us / 1000), (long long)p.suppressed);
     printf("  轮询畅通确认 %lld µs  退出安静 %lld µs  抖动判定 ≥%lld 沿/10 ms  输入异常判定 %lld s（出厂 %lld / %lld / %d / %d）\n",
            (long long)dp.clear_confirm_us, (long long)dp.quiet_exit_us, (long long)dp.chatter_edges,
            (long long)(dp.noisy_poll_us / 1000000), (long long)IrSensor::kDetectDefaults.clear_confirm_us,
@@ -1479,7 +1482,7 @@ static void CmdIr(const char* arg) {
         printf("     检查模块供电/接线；OUT 为开漏输出时加 10kΩ 上拉到 3V3；灵敏度电位器调过头会让比较器一直振荡\n");
     }
     printf("  用法: ir reset（计数清零）| ir debug on|off（空隙/毛刺明细）| ir mon [ms]（引脚高速采样统计，默认 2000）\n");
-    printf("        irsim fast|glitch|gaps|chatter|slow|double|hold（模拟波形自检，不接模块也能验）\n");
+    printf("        irsim fast|glitch|gaps|chatter|slow|double|hold|cooldown（模拟波形自检，不接模块也能验）\n");
 }
 
 // irsim <波形> —— 往**与 ISR 同一条队列**注入模拟波形，不接模块也能验证计数逻辑
@@ -1496,15 +1499,19 @@ static void CmdIrSim(const char* arg) {
         int expect_count;
         int expect_gaps;      // 结束后 last_gaps
         int expect_glitches;  // 毛刺增量
+        int expect_suppressed;  // 冷却抑制增量（出厂冷却 2 s）
     };
     static const Wave waves[] = {
-        {"fast", "遮挡 3 ms（似自由落体）", 1, 0, 0},
-        {"glitch", "遮挡 0.3 ms（电子毛刺）", 0, 0, 1},
-        {"gaps", "10 ms / 空 20 / 10 / 空 40 / 15 ms（一个物体两个空隙）", 1, 2, 0},
-        {"chatter", "8 ms + 边缘 5 次 0.2 ms 抖动", 1, 0, 5},
-        {"slow", "600 ms / 空 300 / 400 ms（慢速物体带孔）", 1, 1, 0},
-        {"double", "5 ms，等 2.5 s，再 5 ms（两个物体）", 2, 0, 0},
-        {"hold", "持续遮挡 3 s", 1, 0, 0},
+        {"fast", "遮挡 3 ms（似自由落体）", 1, 0, 0, 0},
+        {"glitch", "遮挡 0.3 ms（电子毛刺）", 0, 0, 1, 0},
+        {"gaps", "10 ms / 空 20 / 10 / 空 40 / 15 ms（一个物体两个空隙）", 1, 2, 0, 0},
+        {"chatter", "8 ms + 边缘 5 次 0.2 ms 抖动", 1, 0, 5, 0},
+        {"slow", "600 ms / 空 300 / 400 ms（慢速物体带孔）", 1, 1, 0, 0},
+        {"double", "5 ms，等 2.5 s，再 5 ms（两个物体）", 2, 0, 0, 0},
+        {"hold", "持续遮挡 3 s", 1, 0, 0, 0},
+        // ⚠ 间隔必须 > 合并窗口（1 s）且 < 冷却（2 s）才有意义：隔 0.5 s 会被合并窗口判成"同一物体的空隙"，
+        //   根本走不到冷却判定（真机抓到：期望抑制 +1、实际空隙 +1）
+        {"cooldown", "5 ms，等 1.1 s，再 5 ms（超出合并窗口、但在 2 s 冷却内 → 不计数）", 1, 0, 0, 1},
     };
     const Wave* w = nullptr;
     for (const auto& x : waves) {
@@ -1512,7 +1519,7 @@ static void CmdIrSim(const char* arg) {
     }
     if (w == nullptr) {
         printf("用法: irsim <波形>：\n");
-        for (const auto& x : waves) printf("  irsim %-8s %s → 期望计数 +%d\n", x.name, x.desc, x.expect_count);
+        for (const auto& x : waves) printf("  irsim %-8s %s → 期望计数 +%d / 冷却抑制 +%d\n", x.name, x.desc, x.expect_count, x.expect_suppressed);
         return;
     }
     // 注入工具：毫秒级用 vTaskDelay（让出 CPU），微秒级忙等
@@ -1529,13 +1536,13 @@ static void CmdIrSim(const char* arg) {
                (long long)pre.edge_rate);
     }
     // 自检区间：暂停真实中断 + 状态机从"畅通"起步 → 即使输入脚有噪声，结果也是确定的
-    // 自检**按出厂参数**运行：下面的期望值表是按默认参数算的，不能随用户调参漂移；结束后还原
+    // 自检**按出厂参数**运行（含冷却）：下面的期望值表是按默认参数算的，不能随用户调参漂移；结束后还原
     const IrPassParams saved = ir->Params();
-    const bool custom =
-        saved.min_block_us != IR_MIN_BLOCK_US || saved.gap_merge_us != IR_GAP_MERGE_US;
-    if (custom && ir->ApplyParams(IR_MIN_BLOCK_US, IR_GAP_MERGE_US)) {
-        printf("  （自检按出厂参数运行，结束后还原你的设置 %lld µs / %lld ms）\n",
-               (long long)saved.min_block_us, (long long)(saved.gap_merge_us / 1000));
+    const bool custom = saved.min_block_us != IR_MIN_BLOCK_US || saved.gap_merge_us != IR_GAP_MERGE_US ||
+                        saved.cooldown_us != IR_COOLDOWN_US;
+    if (custom && ir->ApplyParams(IR_MIN_BLOCK_US, IR_GAP_MERGE_US, IR_COOLDOWN_US)) {
+        printf("  （自检按出厂参数运行，结束后还原你的设置 %lld µs / %lld ms / 冷却 %lld ms）\n",
+               (long long)saved.min_block_us, (long long)(saved.gap_merge_us / 1000), (long long)(saved.cooldown_us / 1000));
     }
     if (!ir->BeginInjection()) {
         printf("  注入失败（模块未就绪）\n");
@@ -1556,6 +1563,8 @@ static void CmdIrSim(const char* arg) {
         block_ms(600); gap_ms(300); block_ms(400);
     } else if (strcmp(w->name, "double") == 0) {
         block_ms(5); gap_ms(2500); block_ms(5);
+    } else if (strcmp(w->name, "cooldown") == 0) {
+        block_ms(5); gap_ms(1100); block_ms(5);  // 距第一次开始 1.1 s：> 合并窗口 → 新经过；< 冷却 2 s → 抑制
     } else {  // hold
         block_ms(3000);
     }
@@ -1565,13 +1574,14 @@ static void CmdIrSim(const char* arg) {
     const IrSensor::IrStatus after = ir->Status();
     const int64_t dc = after.pass.count - before.pass.count;
     const int64_t dg = after.pass.glitches - before.pass.glitches;
-    // 空隙只在新经过**已结束**时才有意义（glitch 用例没有新经过，last_gaps 沿用上一次的值）
-    const bool gaps_ok = (w->expect_count == 0) || (after.pass.last_gaps == w->expect_gaps);
-    const bool ok = dc == w->expect_count && gaps_ok && dg == w->expect_glitches;
-    printf("  期望 计数 +%d / 空隙 %d / 毛刺 +%d   实际 计数 +%lld / 空隙 %d / 毛刺 +%lld   %s\n",
-           w->expect_count, w->expect_gaps, w->expect_glitches, (long long)dc, after.pass.last_gaps,
-           (long long)dg, ok ? "✓" : "✗（看上方 IrPass 日志；ir debug on 看明细）");
-    if (custom) (void)ir->ApplyParams(saved.min_block_us, saved.gap_merge_us);
+    const int64_t ds = after.pass.suppressed - before.pass.suppressed;
+    // 空隙只在新经过**已结束**时才有意义（glitch / cooldown 用例没有新的**被计数**经过，last_gaps 沿用上一次的值）
+    const bool gaps_ok = (w->expect_count == 0) || (strcmp(w->name, "cooldown") == 0) || (after.pass.last_gaps == w->expect_gaps);
+    const bool ok = dc == w->expect_count && gaps_ok && dg == w->expect_glitches && ds == w->expect_suppressed;
+    printf("  期望 计数 +%d / 空隙 %d / 毛刺 +%d / 冷却抑制 +%d   实际 计数 +%lld / 空隙 %d / 毛刺 +%lld / 冷却抑制 +%lld   %s\n",
+           w->expect_count, w->expect_gaps, w->expect_glitches, w->expect_suppressed, (long long)dc, after.pass.last_gaps,
+           (long long)dg, (long long)ds, ok ? "✓" : "✗（看上方 IrPass 日志；ir debug on 看明细）");
+    if (custom) (void)ir->ApplyParams(saved.min_block_us, saved.gap_merge_us, saved.cooldown_us);
     ir->EndInjection();
 }
 
@@ -1741,7 +1751,7 @@ static void ProcessLine(char* line) {
                    "httptest [GET|POST|PUT|DELETE] [path]  （板内自测 WebServer）\n"
                    "netcfg  （网络负载配置 + 内存余量）  wstat  （WiFi 驱动收发/丢包统计）\n"
                    "ir  （红外避障物体计数：状态/统计；ir reset 清零；ir debug on|off 明细；ir mon [ms] 引脚高速采样）\n"
-                   "irsim fast|glitch|gaps|chatter|slow|double|hold  （注入模拟波形自检计数逻辑）\n"
+                   "irsim fast|glitch|gaps|chatter|slow|double|hold|cooldown  （注入模拟波形自检计数逻辑）\n"
                    "tof [stream on|off|reset|restart|trigger on|off|scan|diag|xchk|xshut|simstall]  tofsim drop|glitch|double|hold  （VL53L0X 落体检测）\n"
                    "sndplay  sndwin  sndlose  sndtest [Hz] [ms]  sndvol <1-100>\n");
         } else if (strcmp(line, "draw") == 0) CmdDraw();

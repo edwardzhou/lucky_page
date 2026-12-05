@@ -11,8 +11,8 @@
 #define TAG "Settings"
 
 // 红外计数参数的出厂默认只认 board_common.h 一处：字段表/成员初值若与它漂移，这里编译不过
-static_assert(IR_MIN_BLOCK_US == 1000 && IR_GAP_MERGE_US == 1000000,
-              "Settings 里红外参数默认值须与 board_common.h 的 IR_MIN_BLOCK_US / IR_GAP_MERGE_US 一致");
+static_assert(IR_MIN_BLOCK_US == 1000 && IR_GAP_MERGE_US == 1000000 && IR_COOLDOWN_US == 2000000,
+              "Settings 里红外参数默认值须与 board_common.h 的 IR_MIN_BLOCK_US / IR_GAP_MERGE_US / IR_COOLDOWN_US 一致");
 // 窗口（near/threshold）直接引用 board_common.h 的宏（字段表同一来源），成员初值走 Settings::kDefaultTof* 常量；
 // 其余非窗口参数的初值是字面量，靠这条断言与宏锁死。
 static_assert(Settings::kDefaultTofNearMm == TOF_NEAR_MM &&
@@ -92,6 +92,7 @@ static const std::vector<IntField>& IntFields() {
         {"ir_quiet_us",      &Settings::ir_quiet_exit_us_,  20000},     // 红外轮询退出安静时间（µs）
         {"ir_chtr_edges",    &Settings::ir_chatter_edges_,  150},       // 红外抖动判定：10 ms 窗口内边沿数
         {"ir_noisy_us",      &Settings::ir_noisy_poll_us_,  5000000},   // 红外输入异常判定时长（µs）
+        {"ir_cool_us",       &Settings::ir_cooldown_us_,    2000000},   // 红外计数冷却（µs，2026-12-04）：冷却内的新经过不计数
         {"tof_thr_mm",      &Settings::tof_thr_mm_,         TOF_THRESHOLD_MM},  // TOF 窗口外边界（远）mm
         {"tof_near_mm",     &Settings::tof_near_mm_,        TOF_NEAR_MM},       // TOF 窗口内边界（近）mm
         {"tof_confirm",     &Settings::tof_confirm_,        2},        // TOF 连续确认帧数

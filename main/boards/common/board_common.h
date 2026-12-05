@@ -60,6 +60,7 @@ inline PrinterPins ResolvePrinterPins(int cfg_tx, int cfg_rx, int cfg_flow) {
 #define IR_OBSTACLE_BLOCKED_LEVEL    0          // 遮挡时模块输出电平（用户确认：常见 LM393 避障模块检测到障碍拉低）
 #define IR_MIN_BLOCK_US              1000       // 最短有效遮挡（µs）：短于此的脉冲视为电子毛刺，不计（1 cm 物体 1 m 落下 ≈ 2.3 ms）
 #define IR_GAP_MERGE_US              1000000    // 空隙合并窗口（µs）：畅通不足 1 s 再次遮挡 = 同一物体
+#define IR_COOLDOWN_US               2000000    // 计数冷却（µs，2026-12-04）：上一次经过开始后 2 s 内的新经过不计数（网页/串口/接口可调 0~60 s）
 #define IR_MIN_OBJECT_INTERVAL_US    2000000    // 用户约束：不同物体间隔 ≥ 2 s（只用于断言与文档，不参与逻辑）
 
 // ===== VL53L0X TOF 落体检测（**软件距离窗口**，2026-12-02；设计 specs/2026-12-02-vl53l0x-tof.md）=====
@@ -111,6 +112,7 @@ static_assert(IR_MIN_BLOCK_US >= 0 && IR_MIN_BLOCK_US < IR_GAP_MERGE_US,
 // 合并窗口若 ≥ 物体最小间隔，相邻两个物体会被并成一个（少计）—— 这是本功能最关键的量纲
 static_assert(IR_GAP_MERGE_US < IR_MIN_OBJECT_INTERVAL_US,
               "红外避障空隙合并窗口必须小于物体最小间隔（2 秒）");
+static_assert(IR_COOLDOWN_US >= 0 && IR_COOLDOWN_US <= 60000000, "红外避障出厂冷却须在 0～60000 ms");
 static_assert(TOF_I2C_HZ <= 400000, "VL53L0X I2C 上限 400 kHz（手册 §3）");
 static_assert(TOF_TIMING_BUDGET_US >= 20000, "VL53L0X timing budget 下限 20 ms（ST API 硬限）");
 static_assert(TOF_THRESHOLD_MM >= 50 && TOF_THRESHOLD_MM <= TOF_RANGE_MAX_VALID_MM,

@@ -115,11 +115,14 @@ def main():
             const on=el.classList.contains('hit');return on}""")
         check("tof 触发图标可进入高亮态（.hit）", flashed)
 
-        print("\n== 红外计数页（ir.html，设计 specs/2026-12-03-ir-all-params.md）==")
-        # 6 项检测参数：回填 = 设备值；关系校验文案与固件同口径；UI 保存 → 接口读回；最后整体还原
+        print("\n== 红外计数页（ir.html，设计 specs/2026-12-03-ir-all-params.md + specs/2026-12-04-ir-cooldown.md）==")
+        # 7 项检测参数：回填 = 设备值；关系校验文案与固件同口径；UI 保存 → 接口读回；最后整体还原
         _, ir0 = api("/api/ir")
         ir = page_objs["ir"]
+        IR_FIELDS7 = ("min_block_us", "gap_merge_us", "cooldown_us", "clear_confirm_us", "quiet_exit_us",
+                      "chatter_edges", "noisy_poll_us")
         IR_INPUTS = [("minBlock", "min_block_us", 1000.0), ("gapMerge", "gap_merge_us", 1000.0),
+                     ("cooldown", "cooldown_us", 1000.0),
                      ("clearConfirm", "clear_confirm_us", 1000.0), ("quietExit", "quiet_exit_us", 1000.0),
                      ("chatterEdges", "chatter_edges", 1.0), ("noisyPoll", "noisy_poll_us", 1000000.0)]
         def ir_filled():
@@ -130,10 +133,12 @@ def main():
                 except Exception:
                     out.append(False)
             return all(out)
-        check("ir 6 个参数框回填 = 设备值", ir_filled(),
+        check("ir 7 个参数框回填 = 设备值", ir_filled(),
               str({el: ir.input_value("#" + el) for el, _, _ in IR_INPUTS}))
         check("ir 状态卡含「当前模式」行", ir.inner_text("#modeV").strip() not in ("", "—"),
               f"modeV={ir.inner_text('#modeV')!r}")
+        check("ir 状态卡含「冷却抑制」行", "冷却抑制" in ir.inner_text("#suppressedV") or ir.inner_text("#suppressedV").strip().isdigit(),
+              f"suppressedV={ir.inner_text('#suppressedV')!r}")
         try:
             # 关系负例：退出安静 < 畅通确认 → 页面拦截（不发 PUT），设备值不变
             ir.fill("#clearConfirm", "8"); ir.fill("#quietExit", "5")   # 都在范围内，只违反关系（范围先于关系）
@@ -147,17 +152,23 @@ def main():
             ir.fill("#clearConfirm", str(float(ir0.get("clear_confirm_us", 3000)) / 1000))
             ir.fill("#quietExit", str(float(ir0.get("quiet_exit_us", 20000)) / 1000))
             ir.fill("#chatterEdges", str(int(ir0.get("chatter_edges", 150)) + 10))
+            # 冷却（第 7 项，specs/2026-12-04-ir-cooldown.md）：范围负例 60001 → 页面拦截；合法值 → 保存读回
+            cool_ok = 2500 if float(ir0.get("cooldown_us", 2000000)) != 2500000 else 3000
+            ir.fill("#cooldown", "60001"); ir.click("#saveBtn"); ir.wait_for_timeout(400)
+            msg = ir.inner_text("#paramMsg")
+            check("ir 页面拦截冷却越界（60001 ms）且文案与固件同口径", "计数冷却时间" in msg and "0 ~ 60 秒" in msg, f"paramMsg={msg!r}")
+            ir.fill("#cooldown", str(cool_ok))
             ir.click("#saveBtn"); ir.wait_for_timeout(1500)
             _, ir_now = api("/api/ir")
             check("ir UI 保存 → 接口读回生效", ir_now.get("chatter_edges") == int(ir0.get("chatter_edges", 150)) + 10,
                   f"读回 {ir_now.get('chatter_edges')}")
+            check("ir UI 保存冷却 → 接口读回生效", ir_now.get("cooldown_us") == cool_ok * 1000,
+                  f"读回 {ir_now.get('cooldown_us')}（期望 {cool_ok * 1000}）")
             check("ir 参数 chip 变「已自定义」", "已自定义" in ir.inner_text("#paramChip"), ir.inner_text("#paramChip"))
         finally:
-            api("/api/ir", "PUT", {k: ir0[k] for k in ("min_block_us", "gap_merge_us", "clear_confirm_us",
-                                                        "quiet_exit_us", "chatter_edges", "noisy_poll_us") if k in ir0})
+            api("/api/ir", "PUT", {k: ir0[k] for k in IR_FIELDS7 if k in ir0})
             _, ir_back = api("/api/ir")
-            check("ir 还原后 6 项与原始一致", all(ir_back.get(k) == ir0.get(k) for k in
-                  ("min_block_us", "gap_merge_us", "clear_confirm_us", "quiet_exit_us", "chatter_edges", "noisy_poll_us")))
+            check("ir 还原后 7 项与原始一致", all(ir_back.get(k) == ir0.get(k) for k in IR_FIELDS7))
 
         print("\n== WiFi 连接流程（设计 specs/2026-12-02-wifi-connect-ux.md）==")
         wf = page_objs["wifi"]

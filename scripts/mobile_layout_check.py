@@ -193,6 +193,42 @@ async def main():
             await pg.screenshot(path=str(SHOTS / f"d-{name}.png"))
             await pg.close()
         await ctx2.close()
+
+        # ---------------- 红外计数页离线功能（demo mock，specs/2026-12-04-ir-cooldown.md）----------------
+        # 真机冒烟（web_smoke.py）不在手边时的兜底：验证「计数冷却」输入框存在、回填/校验/保存/恢复默认
+        # 在 demo.js mock 下闭环 —— mock 若漏同步新字段，这里会红（否则离线校验是假绿）。
+        print("\n[ir 红外计数页 · 计数冷却（离线 demo）]")
+        ctx3 = await browser.new_context(viewport={"width": 1280, "height": 900})
+        pg = await ctx3.new_page()
+        errs = []
+        pg.on("pageerror", lambda e: errs.append(str(e)))
+        await pg.goto(base + "/ir.html?demo=1", wait_until="networkidle", timeout=30000)
+        await pg.wait_for_timeout(900)
+        check("ir 冷却输入框回填 = 出厂 2000", await pg.input_value("#cooldown") == "2000",
+              f"#cooldown={await pg.input_value('#cooldown')!r}")
+        check("ir 状态卡「冷却抑制」行有值", (await pg.inner_text("#suppressedV")).strip() not in ("", "—"),
+              f"suppressedV={await pg.inner_text('#suppressedV')!r}")
+        check("ir 参数 chip 初始为「出厂默认」", "出厂默认" in await pg.inner_text("#paramChip"))
+        await pg.fill("#cooldown", "60001")
+        await pg.click("#saveBtn")
+        await pg.wait_for_timeout(400)
+        msg = await pg.inner_text("#paramMsg")
+        check("ir 冷却越界（60001 ms）被页面拦截，文案与固件同口径",
+              "计数冷却时间" in msg and "0 ~ 60 秒" in msg, f"paramMsg={msg!r}")
+        await pg.fill("#cooldown", "2500")
+        await pg.click("#saveBtn")
+        await pg.wait_for_timeout(1500)
+        check("ir 冷却合法值保存后回填 2500", await pg.input_value("#cooldown") == "2500",
+              f"#cooldown={await pg.input_value('#cooldown')!r}")
+        check("ir 保存后 chip 变「已自定义」", "已自定义" in await pg.inner_text("#paramChip"))
+        cool = await pg.evaluate("async()=>{const r=await window.Lucky.api('/api/ir');return r.cooldown_us}")
+        check("ir 接口读回 cooldown_us = 2500000", cool == 2500000, f"cooldown_us={cool}")
+        await pg.click("#defaultsBtn")
+        await pg.wait_for_timeout(1500)
+        check("ir「恢复默认」后冷却回 2000", await pg.input_value("#cooldown") == "2000",
+              f"#cooldown={await pg.input_value('#cooldown')!r}")
+        check("ir 冷却离线用例全程无脚本异常", not errs, str(errs[:2]))
+        await ctx3.close()
         await browser.close()
 
     httpd.shutdown()

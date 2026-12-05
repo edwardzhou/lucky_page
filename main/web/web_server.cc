@@ -1559,15 +1559,18 @@ esp_err_t WebServer::IrGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(root, "blocked_level", st.blocked_level);
     cJSON_AddNumberToObject(root, "min_block_us", (double)st.min_block_us);
     cJSON_AddNumberToObject(root, "gap_merge_us", (double)st.gap_merge_us);
-    // 2026-12-03：6 项检测参数（specs/2026-12-03-ir-all-params.md）。优先驱动里实际生效的，其次 Settings（模块未就绪时）
+    // 2026-12-03：6 项检测参数（specs/2026-12-03-ir-all-params.md）+ 2026-12-04 冷却（specs/2026-12-04-ir-cooldown.md）。
+    // 优先驱动里实际生效的，其次 Settings（模块未就绪时）
     const IrDetectParams cur = ir ? ir->DetectParams() : IrDetectParams{
         Settings::GetInstance().ir_min_block_us(), Settings::GetInstance().ir_gap_merge_us(),
         Settings::GetInstance().ir_clear_confirm_us(), Settings::GetInstance().ir_quiet_exit_us(),
-        Settings::GetInstance().ir_chatter_edges(), Settings::GetInstance().ir_noisy_poll_us()};
+        Settings::GetInstance().ir_chatter_edges(), Settings::GetInstance().ir_noisy_poll_us(),
+        Settings::GetInstance().ir_cooldown_us()};
     cJSON_AddNumberToObject(root, "clear_confirm_us", (double)cur.clear_confirm_us);
     cJSON_AddNumberToObject(root, "quiet_exit_us", (double)cur.quiet_exit_us);
     cJSON_AddNumberToObject(root, "chatter_edges", (double)cur.chatter_edges);
     cJSON_AddNumberToObject(root, "noisy_poll_us", (double)cur.noisy_poll_us);
+    cJSON_AddNumberToObject(root, "cooldown_us", (double)cur.cooldown_us);
     cJSON* defs = cJSON_AddObjectToObject(root, "defaults");
     cJSON_AddNumberToObject(defs, "min_block_us", (double)IrSensor::kDetectDefaults.min_block_us);
     cJSON_AddNumberToObject(defs, "gap_merge_us", (double)IrSensor::kDetectDefaults.gap_merge_us);
@@ -1575,6 +1578,7 @@ esp_err_t WebServer::IrGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(defs, "quiet_exit_us", (double)IrSensor::kDetectDefaults.quiet_exit_us);
     cJSON_AddNumberToObject(defs, "chatter_edges", (double)IrSensor::kDetectDefaults.chatter_edges);
     cJSON_AddNumberToObject(defs, "noisy_poll_us", (double)IrSensor::kDetectDefaults.noisy_poll_us);
+    cJSON_AddNumberToObject(defs, "cooldown_us", (double)IrSensor::kDetectDefaults.cooldown_us);
     cJSON_AddNumberToObject(root, "min_block_max_us", (double)kIrMinBlockMaxUs);
     cJSON_AddNumberToObject(root, "gap_merge_min_us", (double)kIrGapMergeMinUs);
     cJSON_AddNumberToObject(root, "gap_merge_max_us", (double)kIrGapMergeMaxUs);
@@ -1592,9 +1596,12 @@ esp_err_t WebServer::IrGetHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(range, "chatter_edges_max", (double)kIrChatterEdgesMax);
     cJSON_AddNumberToObject(range, "noisy_poll_us_min", (double)kIrNoisyPollMinUs);
     cJSON_AddNumberToObject(range, "noisy_poll_us_max", (double)kIrNoisyPollMaxUs);
+    cJSON_AddNumberToObject(range, "cooldown_us_min", (double)kIrCooldownMinUs);
+    cJSON_AddNumberToObject(range, "cooldown_us_max", (double)kIrCooldownMaxUs);
 
     cJSON* s = cJSON_AddObjectToObject(root, "status");
     cJSON_AddNumberToObject(s, "count", (double)p.count);
+    cJSON_AddNumberToObject(s, "suppressed", (double)p.suppressed);   // 冷却期内被抑制（不计数）的经过数
     cJSON_AddNumberToObject(s, "passes_ended", (double)p.passes_ended);
     cJSON_AddStringToObject(s, "state", IrStateName(p.state));
     cJSON_AddBoolToObject(s, "level_blocked", p.level_blocked);
@@ -1615,7 +1622,7 @@ esp_err_t WebServer::IrGetHandler(httpd_req_t* req) {
     return SendJson(req, JsonDump(root));
 }
 
-// PUT /api/ir —— 六字段可选（整数；时长 µs、边沿数个），至少一个；缺省项沿用当前值。
+// PUT /api/ir —— 七字段可选（整数；时长 µs、边沿数个），至少一个；缺省项沿用当前值。
 // 整体校验 IrAllParamsCheck 在 HTTP 任务内（失败 400 且不落库）；通过才进主线程写 Settings + SaveSync，再立即生效。
 esp_err_t WebServer::IrPutHandler(httpd_req_t* req) {
     const std::string body = ReadBody(req);
@@ -1629,11 +1636,13 @@ esp_err_t WebServer::IrPutHandler(httpd_req_t* req) {
         {"min_block_us", &IrDetectParams::min_block_us},   {"gap_merge_us", &IrDetectParams::gap_merge_us},
         {"clear_confirm_us", &IrDetectParams::clear_confirm_us}, {"quiet_exit_us", &IrDetectParams::quiet_exit_us},
         {"chatter_edges", &IrDetectParams::chatter_edges}, {"noisy_poll_us", &IrDetectParams::noisy_poll_us},
+        {"cooldown_us", &IrDetectParams::cooldown_us},
     };
+    constexpr size_t kIrFieldCount = sizeof(kFields) / sizeof(kFields[0]);   // 7
     IrDetectParams next;          // 缺省项沿用当前值：优先驱动里实际生效的，其次 Settings（模块未就绪时）
     bool any = false, bad_type = false;
-    cJSON* seen[6] = {};
-    for (size_t i = 0; i < 6; ++i) {
+    cJSON* seen[kIrFieldCount] = {};
+    for (size_t i = 0; i < kIrFieldCount; ++i) {
         cJSON* j = cJSON_GetObjectItem(root, kFields[i].name);
         seen[i] = j;
         if (j == nullptr) continue;
@@ -1646,7 +1655,7 @@ esp_err_t WebServer::IrPutHandler(httpd_req_t* req) {
     }
     if (!any) {
         cJSON_Delete(root);
-        return SendError(req, "需要 min_block_us / gap_merge_us / clear_confirm_us / quiet_exit_us / chatter_edges / noisy_poll_us 之一");
+        return SendError(req, "需要 min_block_us / gap_merge_us / clear_confirm_us / quiet_exit_us / chatter_edges / noisy_poll_us / cooldown_us 之一");
     }
     {
         const IrSensor* ir = Application::GetInstance().ir_sensor();
@@ -1656,9 +1665,10 @@ esp_err_t WebServer::IrPutHandler(httpd_req_t* req) {
                                                                Settings::GetInstance().ir_clear_confirm_us(),
                                                                Settings::GetInstance().ir_quiet_exit_us(),
                                                                Settings::GetInstance().ir_chatter_edges(),
-                                                               Settings::GetInstance().ir_noisy_poll_us()};
+                                                               Settings::GetInstance().ir_noisy_poll_us(),
+                                                               Settings::GetInstance().ir_cooldown_us()};
     }
-    for (size_t i = 0; i < 6; ++i) {
+    for (size_t i = 0; i < kIrFieldCount; ++i) {
         if (seen[i] != nullptr) next.*(kFields[i].member) = static_cast<int64_t>(seen[i]->valuedouble);
     }
     cJSON_Delete(root);
@@ -1678,6 +1688,7 @@ esp_err_t WebServer::IrPutHandler(httpd_req_t* req) {
         s.set_ir_quiet_exit_us(static_cast<int>(saved.quiet_exit_us));
         s.set_ir_chatter_edges(static_cast<int>(saved.chatter_edges));
         s.set_ir_noisy_poll_us(static_cast<int>(saved.noisy_poll_us));
+        s.set_ir_cooldown_us(static_cast<int>(saved.cooldown_us));
         ctx->ok = s.SaveSync();
         return "ok";
     });
@@ -1695,6 +1706,7 @@ esp_err_t WebServer::IrPutHandler(httpd_req_t* req) {
     cJSON_AddNumberToObject(out, "quiet_exit_us", (double)next.quiet_exit_us);
     cJSON_AddNumberToObject(out, "chatter_edges", (double)next.chatter_edges);
     cJSON_AddNumberToObject(out, "noisy_poll_us", (double)next.noisy_poll_us);
+    cJSON_AddNumberToObject(out, "cooldown_us", (double)next.cooldown_us);
     cJSON_AddBoolToObject(out, "applied", applied);   // false = 模块未就绪，仅保存，下次启动生效
     return SendJson(req, JsonDump(out));
 }

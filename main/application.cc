@@ -311,7 +311,7 @@ void Application::InitIrSensor() {
     // 参数来自 Settings（Web/串口可改，立即生效；设计 specs/2026-11-28-ir-params-ui.md），
     // 驱动层不直接依赖 Settings —— 这里读出后传进去，Start() 内再校验一次
     auto& settings = Settings::GetInstance();
-    // 6 项参数（specs/2026-12-03-ir-all-params.md）
+    // 7 项参数（6 项见 specs/2026-12-03-ir-all-params.md，冷却见 specs/2026-12-04-ir-cooldown.md）
     IrDetectParams params;
     params.min_block_us = settings.ir_min_block_us();
     params.gap_merge_us = settings.ir_gap_merge_us();
@@ -319,6 +319,7 @@ void Application::InitIrSensor() {
     params.quiet_exit_us = settings.ir_quiet_exit_us();
     params.chatter_edges = settings.ir_chatter_edges();
     params.noisy_poll_us = settings.ir_noisy_poll_us();
+    params.cooldown_us = settings.ir_cooldown_us();
     ir_sensor_ = std::make_unique<IrSensor>();
     if (!ir_sensor_->Start(params)) {
         ESP_LOGW(TAG, "红外避障模块未就绪（不影响抽奖/打印；原因见上方 IrPass 日志，串口 ir 可查）");

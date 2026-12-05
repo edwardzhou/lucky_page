@@ -2,7 +2,8 @@
 
 IrPassCounter::IrPassCounter(const IrPassParams& params)
     : min_block_us_(params.min_block_us < 0 ? 0 : params.min_block_us),
-      gap_merge_us_(params.gap_merge_us < 1 ? 1 : params.gap_merge_us) {}
+      gap_merge_us_(params.gap_merge_us < 1 ? 1 : params.gap_merge_us),
+      cooldown_us_(params.cooldown_us < 0 ? 0 : params.cooldown_us) {}
 
 IrParamIssue IrParamsCheck(int64_t min_block_us, int64_t gap_merge_us) {
     if (min_block_us < kIrMinBlockMinUs || min_block_us > kIrMinBlockMaxUs) {
@@ -45,6 +46,9 @@ IrAllParamIssue IrAllParamsCheck(const IrDetectParams& p) {
     if (p.noisy_poll_us < kIrNoisyPollMinUs || p.noisy_poll_us > kIrNoisyPollMaxUs) {
         return IrAllParamIssue::kNoisyPollRange;
     }
+    if (p.cooldown_us < kIrCooldownMinUs || p.cooldown_us > kIrCooldownMaxUs) {
+        return IrAllParamIssue::kCooldownRange;
+    }
     // 关系
     if (p.min_block_us >= p.gap_merge_us) return IrAllParamIssue::kMinNotLess;
     if (p.clear_confirm_us >= p.gap_merge_us) return IrAllParamIssue::kClearNotLessGap;
@@ -61,6 +65,7 @@ const char* IrAllParamIssueText(IrAllParamIssue issue) {
         case IrAllParamIssue::kQuietExitRange: return "轮询退出安静时间必须在 5 ~ 1000 毫秒之间";
         case IrAllParamIssue::kChatterEdgesRange: return "抖动判定边沿数必须在 20 ~ 2000 之间";
         case IrAllParamIssue::kNoisyPollRange: return "输入异常判定时长必须在 1 ~ 60 秒之间";
+        case IrAllParamIssue::kCooldownRange: return "计数冷却时间必须在 0 ~ 60 秒之间";
         case IrAllParamIssue::kMinNotLess: return "最短有效遮挡必须小于空隙合并窗口";
         case IrAllParamIssue::kClearNotLessGap: return "轮询畅通确认必须小于空隙合并窗口（否则每个空隙都会结束经过）";
         case IrAllParamIssue::kQuietNotLessClear: return "轮询退出安静时间必须不小于轮询畅通确认";
@@ -85,6 +90,12 @@ bool IrPassCounter::SetParams(int64_t min_block_us, int64_t gap_merge_us) {
     return true;   // 到期时刻由 NextDeadlineUs() 按新参数现算，进行中的经过自然按新窗口结束
 }
 
+bool IrPassCounter::SetCooldownUs(int64_t cooldown_us) {
+    if (cooldown_us < kIrCooldownMinUs || cooldown_us > kIrCooldownMaxUs) return false;
+    cooldown_us_ = cooldown_us;   // 基准不变：下一次"新经过"确认时按新值判定
+    return true;
+}
+
 // ============================================================================
 // 时间单调保护：多来源时间戳（ISR / 控制台注入 / tick）交错时可能"倒流"，
 // 按上次时刻处理即可 —— 否则会出现负时长并误判成毛刺或空隙。
@@ -98,6 +109,7 @@ int64_t IrPassCounter::ClampNow(int64_t now_us) {
 void IrPassCounter::SyncInitial(int64_t now_us, bool blocked) {
     last_now_ = now_us;
     level_blocked_ = blocked;
+    cool_base_us_ = -1;   // 冷却基准清空：开机 / 自检都从"无基准"起步
     if (blocked) {
         // 开机时光束已被挡住：不知道它挡了多久，不能当新物体 → 序号 0，不计
         state_ = IrPassState::kBlocked;
@@ -182,16 +194,31 @@ IrPassEvent IrPassCounter::ConfirmPending(int64_t now_us, bool still_blocked) {
     const int64_t dur = now_us - pend_start_us_;
     IrPassEvent ev;
     ev.now_us = now_us;
+    ev.duration_us = dur;
     if (!pend_from_pass_) {
-        // 新物体：此刻计数
-        ++count_;
-        pass_index_ = count_;
-        pass_start_us_ = pend_start_us_;
-        blocked_total_us_ = 0;
-        gaps_ = 0;
-        max_gap_us_ = 0;
-        ev.kind = IrPassEvent::Kind::kPassStart;
-        ev.pass_index = pass_index_;
+        // 新物体：此刻判定冷却 —— 距上一个被确认的新经过（计数或抑制）开始不足 cooldown → 不计数（基准续期）
+        const bool in_cooldown =
+            cooldown_us_ > 0 && cool_base_us_ >= 0 && (pend_start_us_ - cool_base_us_) < cooldown_us_;
+        cool_base_us_ = pend_start_us_;
+        if (in_cooldown) {
+            ++suppressed_;
+            pass_index_ = 0;                 // 序号 0：结束时不进经过统计（与"开机前已遮挡"同一口径）
+            pass_start_us_ = pend_start_us_;
+            blocked_total_us_ = 0;
+            gaps_ = 0;
+            max_gap_us_ = 0;
+            ev.kind = IrPassEvent::Kind::kSuppressed;
+            ev.pass_index = 0;
+        } else {
+            ++count_;
+            pass_index_ = count_;
+            pass_start_us_ = pend_start_us_;
+            blocked_total_us_ = 0;
+            gaps_ = 0;
+            max_gap_us_ = 0;
+            ev.kind = IrPassEvent::Kind::kPassStart;
+            ev.pass_index = pass_index_;
+        }
     } else {
         ev.kind = IrPassEvent::Kind::kReblock;
         ev.pass_index = pass_index_;
@@ -265,6 +292,7 @@ IrPassSnapshot IrPassCounter::Snapshot() const {
     s.longest_pass_us = longest_pass_us_;
     s.shortest_pass_us = shortest_pass_us_;
     s.glitches = glitches_;
+    s.suppressed = suppressed_;
     return s;
 }
 
@@ -272,6 +300,7 @@ void IrPassCounter::Reset() {
     count_ = 0;
     passes_ended_ = 0;
     glitches_ = 0;
+    suppressed_ = 0;   // 冷却基准 cool_base_us_ **保留**：清零不能绕过冷却
     longest_pass_us_ = 0;
     shortest_pass_us_ = 0;
     last_ = IrPassSnapshot{};

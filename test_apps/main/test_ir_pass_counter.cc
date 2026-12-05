@@ -192,9 +192,11 @@ TEST(IrPassCounter, TwoObjectsTwoAndHalfSecondsApartCountTwice) {
 }
 
 TEST(IrPassCounter, GapBoundaryIsDecidedByEdgeNotByTickTiming) {
+    // ⚠ 本用例只验证"合并窗口边界"这一个性质，故显式关闭冷却（{min, gap, 0}）：
+    //   2026-12-04 起出厂冷却 2 s，下面两个物体只隔 1.0 s，按新需求第二个必然被抑制（见 ③）。
     // ① 窗口差 1 µs 未到 → 同一物体（空隙）
     {
-        IrPassCounter c({kMinBlock, kGapMerge});
+        IrPassCounter c({kMinBlock, kGapMerge, 0});
         Recorder r(c);
         c.SyncInitial(0, false);
         c.OnEdge(0, true);
@@ -210,7 +212,7 @@ TEST(IrPassCounter, GapBoundaryIsDecidedByEdgeNotByTickTiming) {
     }
     // ② 恰好到窗口 → 先结束再开始（与 tick 是否先到无关）
     {
-        IrPassCounter c({kMinBlock, kGapMerge});
+        IrPassCounter c({kMinBlock, kGapMerge, 0});
         Recorder r(c);
         c.SyncInitial(0, false);
         c.OnEdge(0, true);
@@ -224,6 +226,22 @@ TEST(IrPassCounter, GapBoundaryIsDecidedByEdgeNotByTickTiming) {
         c.OnTick(10 * kMs + kGapMerge + kMinBlock);
         EXPECT_EQ(2, c.Snapshot().count);
         EXPECT_EQ(2, (int)r.Count(Kind::kPassStart));
+    }
+    // ③ 同一序列、出厂冷却（2 s）：上一次"结束"照发，但新经过在冷却内 → 不计数、只抑制
+    {
+        IrPassCounter c({kMinBlock, kGapMerge});
+        Recorder r(c);
+        c.SyncInitial(0, false);
+        c.OnEdge(0, true);
+        c.OnTick(kMinBlock);
+        c.OnEdge(10 * kMs, false);
+        c.OnEdge(10 * kMs + kGapMerge, true);
+        EXPECT_EQ(1, (int)r.Count(Kind::kPassEnd));
+        c.OnTick(10 * kMs + kGapMerge + kMinBlock);
+        EXPECT_EQ(1, c.Snapshot().count);
+        EXPECT_EQ(1, c.Snapshot().suppressed);
+        EXPECT_EQ(1, (int)r.Count(Kind::kPassStart));
+        EXPECT_EQ(1, (int)r.Count(Kind::kSuppressed));
     }
 }
 
@@ -300,12 +318,14 @@ TEST(IrPassCounter, DuplicateSameLevelEventsAreNoops) {
 }
 
 TEST(IrPassCounter, InvalidParamsFallBackToSafeValues) {
-    IrPassCounter c({0, 0});
+    // 冷却显式给 0：本用例的两个"物体"只隔 3 µs，测的是兜底不是冷却（出厂冷却 2 s 下第二个必被抑制）
+    IrPassCounter c({0, 0, 0});
     EXPECT_EQ(0, c.min_block_us());
     EXPECT_EQ(1, c.gap_merge_us());
-    IrPassCounter d({-5, -7});
+    IrPassCounter d({-5, -7, -9});
     EXPECT_EQ(0, d.min_block_us());
     EXPECT_EQ(1, d.gap_merge_us());
+    EXPECT_EQ(0, d.cooldown_us());                    // 负数冷却兜底为 0（关闭）
     // 不应"每次都被吞"：0 µs 的遮挡立即确认；1 µs 后再遮挡就是新物体
     c.SyncInitial(0, false);
     c.OnEdge(0, true);
@@ -427,9 +447,10 @@ TEST(IrPassCounter, ParamCheckBounds) {
 }
 
 TEST(IrPassCounter, SetParamsAppliesImmediately) {
-    IrPassCounter c({kMinBlock, kGapMerge});
+    IrPassCounter c({kMinBlock, kGapMerge, 0});        // 冷却关闭：本用例测 SetParams 即时生效（第二次经过在 400 ms）
     EXPECT_EQ(kMinBlock, c.min_block_us());
     EXPECT_EQ(kGapMerge, c.gap_merge_us());
+    EXPECT_EQ(0, c.cooldown_us());
     c.SyncInitial(0, false);
     c.OnEdge(0, true);
     c.OnTick(kMinBlock);                 // Start#1
@@ -460,4 +481,134 @@ TEST(IrPassCounter, SetParamsRejectsInvalidAndKeepsOld) {
     EXPECT_FALSE(c.SetParams(400 * kMs, 300 * kMs));        // min > gap
     EXPECT_EQ(kMinBlock, c.min_block_us());                 // 一个都没改成
     EXPECT_EQ(kGapMerge, c.gap_merge_us());
+}
+
+// ============================================================================
+// 冷却（specs/2026-12-04-ir-cooldown.md）：上一次被确认的新经过开始后 cooldown 内的
+// 新经过不计数、只累加 suppressed，并以它为新的冷却基准。
+// ============================================================================
+namespace {
+constexpr int64_t kCooldown = 2 * kSec;   // 出厂冷却 2 s
+
+/// 一次 5 ms 的经过：返回首次遮挡时刻
+int64_t Pass(IrPassCounter& c, int64_t t0) {
+    c.OnEdge(t0, true);
+    c.OnTick(t0 + 5 * kMs);        // 仍遮挡且 ≥ min_block → 确认
+    c.OnEdge(t0 + 5 * kMs, false);
+    c.OnTick(t0 + 5 * kMs + kGapMerge);   // 畅通满窗口 → 结束
+    return t0;
+}
+}  // namespace
+
+TEST(IrPassCounter, FactoryCooldownIsTwoSeconds) {
+    IrPassCounter c({kMinBlock, kGapMerge});
+    EXPECT_EQ(2000000, c.cooldown_us());
+    EXPECT_EQ(2000000, IrDetectParams{}.cooldown_us);
+    EXPECT_EQ(0, c.Snapshot().suppressed);
+}
+
+TEST(IrPassCounter, PassInsideCooldownIsSuppressedAndRenewsBase) {
+    IrPassCounter c({kMinBlock, kGapMerge, kCooldown});
+    Recorder r(c);
+    c.SyncInitial(0, false);
+    Pass(c, 10 * kMs);
+    EXPECT_EQ(1, c.Snapshot().count);
+
+    // 1.5 s 后：在冷却内（距上次开始 1.5 s < 2 s）→ 不计数、抑制 +1、发 kSuppressed
+    Pass(c, 1510 * kMs);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(1, c.Snapshot().suppressed);
+    EXPECT_EQ(1, (int)r.Count(Kind::kSuppressed));
+    // 事件序列：Start#1 / End#1 / Suppressed / End(序号 0)
+    EXPECT_EQ(4, (int)r.size());
+    EXPECT_EQ(Kind::kSuppressed, r.At(2).kind);
+    EXPECT_EQ(0, r.At(2).pass_index);                       // 与"开机前已遮挡"同样序号 0
+    EXPECT_EQ(5000, r.At(2).duration_us);
+    EXPECT_EQ(0, r.At(3).pass_index);                       // 被抑制经过的结束事件序号也是 0
+    EXPECT_EQ(1, c.Snapshot().passes_ended);                // 被抑制的不进经过统计
+    EXPECT_EQ(5000, c.Snapshot().last_duration_us);        // last_ 仍是上次**被计数**的经过（5 ms）
+
+    // 基准已续到 1510 ms：再过 1.5 s（距第一次 3.0 s > 2 s）仍在冷却 → 再抑制
+    Pass(c, 3010 * kMs);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(2, c.Snapshot().suppressed);
+    EXPECT_EQ(2, (int)r.Count(Kind::kSuppressed));
+}
+
+TEST(IrPassCounter, PassAfterCooldownCountsAgain) {
+    IrPassCounter c({kMinBlock, kGapMerge, kCooldown});
+    Recorder r(c);
+    Pass(c, 0);                                               // 结束 tick 在 1005 ms
+    Pass(c, 1100 * kMs);                                      // 抑制，基准 = 1100 ms
+    EXPECT_EQ(1, c.Snapshot().suppressed);
+    Pass(c, 1100 * kMs + kCooldown - 1);                      // 差 1 µs 到期 → 仍抑制，基准 = 3099 ms
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(2, c.Snapshot().suppressed);
+    Pass(c, 1100 * kMs + 2 * kCooldown - 1);                  // 距上一个基准恰好 2 s → 计数
+    EXPECT_EQ(2, c.Snapshot().count);
+    EXPECT_EQ(2, c.Snapshot().passes_ended);
+    EXPECT_EQ(2, (int)r.Count(Kind::kSuppressed));          // 第 2、3 次被抑制
+    EXPECT_EQ(2, (int)r.Count(Kind::kPassStart));
+    EXPECT_EQ(2, r.At(6).pass_index);                       // 第 2 个 kPassStart 序号 2（Start/End/Supp/End/Supp/End/Start）
+}
+
+TEST(IrPassCounter, ZeroCooldownNeverSuppresses) {
+    IrPassCounter c({kMinBlock, kGapMerge, 0});
+    Recorder r(c);
+    Pass(c, 0);
+    Pass(c, 1100 * kMs);                                    // 冷却 0 → 照常计数（旧行为）
+    Pass(c, 2200 * kMs);
+    EXPECT_EQ(3, c.Snapshot().count);
+    EXPECT_EQ(0, c.Snapshot().suppressed);
+    EXPECT_EQ(0, (int)r.Count(Kind::kSuppressed));
+    // 负数兜底为 0
+    IrPassCounter n({kMinBlock, kGapMerge, -5});
+    EXPECT_EQ(0, n.cooldown_us());
+}
+
+TEST(IrPassCounter, GapInsideSuppressedPassIsNotANewPass) {
+    IrPassCounter c({kMinBlock, kGapMerge, kCooldown});
+    Recorder r(c);
+    Pass(c, 0);
+    c.OnEdge(1100 * kMs, true);                            // 须在上一次结束 tick（1005 ms）之后
+    c.OnTick(1105 * kMs);                                   // 抑制（基准 1100 ms）
+    c.OnEdge(1105 * kMs, false);
+    c.OnEdge(1120 * kMs, true);                             // 15 ms 空隙：同一经过
+    c.OnTick(1125 * kMs);
+    c.OnEdge(1125 * kMs, false);
+    c.OnTick(1125 * kMs + kGapMerge);
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(1, c.Snapshot().suppressed);
+    EXPECT_EQ(1, (int)r.Count(Kind::kSuppressed));          // 空隙里的再次遮挡不会再判一次冷却
+    EXPECT_EQ(1, (int)r.Count(Kind::kReblock));             // 空隙照常发事件，不受冷却影响
+    EXPECT_EQ(2, (int)r.Count(Kind::kPassEnd));             // 两次经过各结束一次（被抑制的也结束，序号 0）
+}
+
+TEST(IrPassCounter, ResetKeepsCooldownBaseAndClearsSuppressed) {
+    IrPassCounter c({kMinBlock, kGapMerge, kCooldown});
+    Pass(c, 0);
+    Pass(c, 1100 * kMs);                                     // 抑制，基准 = 1100 ms（上一次结束 tick 在 1005 ms，须在其后）
+    EXPECT_EQ(1, c.Snapshot().suppressed);
+    c.Reset();
+    EXPECT_EQ(0, c.Snapshot().count);
+    EXPECT_EQ(0, c.Snapshot().suppressed);
+    Pass(c, 2400 * kMs);                                    // 基准（1100 ms）保留：1.3 s < 2 s → 仍抑制
+    EXPECT_EQ(0, c.Snapshot().count);
+    EXPECT_EQ(1, c.Snapshot().suppressed);
+    // SyncInitial 清空基准
+    c.SyncInitial(2450 * kMs, false);
+    Pass(c, 2500 * kMs);
+    EXPECT_EQ(1, c.Snapshot().count);
+}
+
+TEST(IrPassCounter, SetCooldownAppliesImmediatelyAndRejectsInvalid) {
+    IrPassCounter c({kMinBlock, kGapMerge, 0});
+    EXPECT_FALSE(c.SetCooldownUs(-1));
+    EXPECT_FALSE(c.SetCooldownUs(60000001));
+    EXPECT_EQ(0, c.cooldown_us());
+    Pass(c, 0);
+    EXPECT_TRUE(c.SetCooldownUs(10 * kSec));                // 基准是 0：之后都算冷却内
+    Pass(c, 1100 * kMs);                                     // 基准是 0：在 10 s 冷却内 → 抑制
+    EXPECT_EQ(1, c.Snapshot().count);
+    EXPECT_EQ(1, c.Snapshot().suppressed);
 }

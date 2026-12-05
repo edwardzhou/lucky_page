@@ -119,12 +119,13 @@ bool IrSensor::Start(const IrDetectParams& params) {
         return false;
     }
     counter_.SetEventCallback([this](const IrPassEvent& ev) { Log(ev); });
-    // 初始 6 项参数：Settings 里可能是继承自别的固件/手改的坏值 → 整体校验，非法回落出厂并告警
+    // 初始 7 项参数：Settings 里可能是继承自别的固件/手改的坏值 → 整体校验，非法回落出厂并告警
     chatter_edges_.store(kStormWindowEdges, std::memory_order_relaxed);
     noisy_poll_us_.store(kNoisyPollUs, std::memory_order_relaxed);
     filter_.SetParams(kClearConfirmUs, kQuietExitUs);
     if (IrAllParamsCheck(params) == IrAllParamIssue::kOk) {
         counter_.SetParams(params.min_block_us, params.gap_merge_us);
+        (void)counter_.SetCooldownUs(params.cooldown_us);   // 已整体校验，这里必成功
         filter_.SetParams(params.clear_confirm_us, params.quiet_exit_us);
         chatter_edges_.store((uint32_t)params.chatter_edges, std::memory_order_relaxed);
         noisy_poll_us_.store(params.noisy_poll_us, std::memory_order_relaxed);
@@ -153,10 +154,11 @@ bool IrSensor::Start(const IrDetectParams& params) {
     ready_.store(true);
     const bool blocked_at_boot = counter_.Snapshot().state == IrPassState::kBlocked;
     ESP_LOGI(TAG,
-             "红外避障模块就绪：GPIO%d，遮挡=%s，最短有效遮挡 %lld µs，空隙合并窗口 %lld ms，"
+             "红外避障模块就绪：GPIO%d，遮挡=%s，最短有效遮挡 %lld µs，空隙合并窗口 %lld ms，计数冷却 %lld ms，"
              "当前电平=%d（%s）",
              (int)IR_OBSTACLE_GPIO, IR_OBSTACLE_BLOCKED_LEVEL == 0 ? "低电平" : "高电平",
              (long long)counter_.min_block_us(), (long long)(counter_.gap_merge_us() / 1000),
+             (long long)(counter_.cooldown_us() / 1000),
              gpio_get_level(IR_OBSTACLE_GPIO), blocked_at_boot ? "被遮挡" : "畅通");
     if (blocked_at_boot) {
         ESP_LOGW(TAG, "开机时光束已被遮挡：等它恢复畅通，这一次不计（序号 0）");
@@ -384,6 +386,12 @@ void IrSensor::Log(const IrPassEvent& ev) {
                      (long long)ev.pass_index, (long long)MsPart(ev.gap_us),
                      (long long)MsTenth(ev.gap_us), ev.gaps);
             break;
+        case IrPassEvent::Kind::kSuppressed:
+            // 冷却期内的新经过：不计数（上一次被确认的新经过开始不足 cooldown）。默认打 INFO：调冷却时要用它对照
+            ESP_LOGI(TAG, "冷却期内的新经过被抑制（开机 %lld.%03lld s，持续 %lld.%01lld ms），不计数；累计抑制 %lld",
+                     (long long)SecPart(ev.now_us), (long long)SecMs(ev.now_us), (long long)MsPart(ev.blocked_total_us),
+                     (long long)MsTenth(ev.blocked_total_us), (long long)counter_.Snapshot().suppressed);
+            break;
         case IrPassEvent::Kind::kGlitch:
             ESP_LOGD(TAG, "忽略 %lld µs 毛刺（开机 %lld.%03lld s）", (long long)ev.duration_us,
                      (long long)SecPart(ev.now_us), (long long)SecMs(ev.now_us));
@@ -416,6 +424,7 @@ IrSensor::IrStatus IrSensor::Status() const {
         st.pass = counter_.Snapshot();
         st.min_block_us = counter_.min_block_us();
         st.gap_merge_us = counter_.gap_merge_us();
+        st.cooldown_us = counter_.cooldown_us();
         xSemaphoreGive(mutex_);
     }
     if (st.ready) st.raw_level = gpio_get_level(IR_OBSTACLE_GPIO);
@@ -444,15 +453,18 @@ void IrSensor::ResetCounter() {
     xSemaphoreGive(mutex_);
 }
 
-bool IrSensor::ApplyParams(int64_t min_block_us, int64_t gap_merge_us) {
+bool IrSensor::ApplyParams(int64_t min_block_us, int64_t gap_merge_us, int64_t cooldown_us) {
     if (mutex_ == nullptr) return false;
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool ok = counter_.SetParams(min_block_us, gap_merge_us);
+    // 冷却先校验后写：min/gap 写入失败时冷却也不会被改（三项要么全成、要么全不变）
+    const bool cool_ok = cooldown_us >= kIrCooldownMinUs && cooldown_us <= kIrCooldownMaxUs;
+    const bool ok = cool_ok && counter_.SetParams(min_block_us, gap_merge_us);
+    if (ok) (void)counter_.SetCooldownUs(cooldown_us);   // 范围已校验，这里必成功
     xSemaphoreGive(mutex_);
     if (ok) {
         // 任务下一次算到期时刻就按新窗口；进行中的经过自然按新窗口收尾
-        ESP_LOGI(TAG, "红外参数已更新：最短有效遮挡 %lld µs，空隙合并窗口 %lld ms",
-                 (long long)min_block_us, (long long)(gap_merge_us / 1000));
+        ESP_LOGI(TAG, "红外参数已更新：最短有效遮挡 %lld µs，空隙合并窗口 %lld ms，计数冷却 %lld ms",
+                 (long long)min_block_us, (long long)(gap_merge_us / 1000), (long long)(cooldown_us / 1000));
     }
     return ok;
 }
@@ -465,6 +477,7 @@ IrDetectParams IrSensor::DetectParams() const {
     p.gap_merge_us = counter_.gap_merge_us();
     p.clear_confirm_us = filter_.clear_confirm_us();
     p.quiet_exit_us = filter_.quiet_us();
+    p.cooldown_us = counter_.cooldown_us();
     xSemaphoreGive(mutex_);
     p.chatter_edges = chatter_edges_.load();
     p.noisy_poll_us = noisy_poll_us_.load();
@@ -476,13 +489,15 @@ bool IrSensor::ApplyDetectParams(const IrDetectParams& p) {
     if (issue != IrAllParamIssue::kOk || mutex_ == nullptr) return false;
     xSemaphoreTake(mutex_, portMAX_DELAY);
     (void)counter_.SetParams(p.min_block_us, p.gap_merge_us);   // 已整体校验，这里必成功
+    (void)counter_.SetCooldownUs(p.cooldown_us);
     filter_.SetParams(p.clear_confirm_us, p.quiet_exit_us);
     xSemaphoreGive(mutex_);
     chatter_edges_.store((uint32_t)p.chatter_edges, std::memory_order_relaxed);
     noisy_poll_us_.store(p.noisy_poll_us, std::memory_order_relaxed);
-    ESP_LOGI(TAG, "红外参数已更新：最短遮挡 %lld µs，合并窗口 %lld ms，畅通确认 %lld µs，退出安静 %lld µs，"
+    ESP_LOGI(TAG, "红外参数已更新：最短遮挡 %lld µs，合并窗口 %lld ms，冷却 %lld ms，畅通确认 %lld µs，退出安静 %lld µs，"
                   "抖动门限 %lld 沿/10 ms，异常判定 %lld s",
-             (long long)p.min_block_us, (long long)(p.gap_merge_us / 1000), (long long)p.clear_confirm_us,
+             (long long)p.min_block_us, (long long)(p.gap_merge_us / 1000), (long long)(p.cooldown_us / 1000),
+             (long long)p.clear_confirm_us,
              (long long)p.quiet_exit_us, (long long)p.chatter_edges, (long long)(p.noisy_poll_us / 1000000));
     return true;
 }
@@ -493,6 +508,7 @@ IrPassParams IrSensor::Params() const {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     p.min_block_us = counter_.min_block_us();
     p.gap_merge_us = counter_.gap_merge_us();
+    p.cooldown_us = counter_.cooldown_us();
     xSemaphoreGive(mutex_);
     return p;
 }

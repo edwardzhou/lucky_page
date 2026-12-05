@@ -142,6 +142,9 @@ public:
     void set_ir_chatter_edges(int v) { ir_chatter_edges_ = v; }
     int ir_noisy_poll_us() const { return ir_noisy_poll_us_; }
     void set_ir_noisy_poll_us(int v) { ir_noisy_poll_us_ = v; }
+    // 2026-12-04 第 7 项：计数冷却（specs/2026-12-04-ir-cooldown.md），0 = 关闭
+    int ir_cooldown_us() const { return ir_cooldown_us_; }
+    void set_ir_cooldown_us(int v) { ir_cooldown_us_ = v; }
     // TOF 落体检测参数（2026-12-02，设计 specs/2026-12-02-vl53l0x-tof.md §11）。运行期由 TofSensor 读取并过
     // TofParamsCheck；范围校验在写入侧（HTTP/串口）。不属于网络配置：恢复默认不碰。tof_trigger 出厂 0（安全）。
     // 出厂窗口：与 board_common.h 的 TOF_NEAR_MM / TOF_THRESHOLD_MM 同值（settings.cc 的 static_assert 锁死）
@@ -282,6 +285,7 @@ private:
     int ir_quiet_exit_us_ = 20000;       // 轮询退出安静时间（µs）
     int ir_chatter_edges_ = 150;         // 10 ms 窗口内边沿 ≥ 此值 → 切轮询
     int ir_noisy_poll_us_ = 5000000;     // 轮询中无一次确认畅通 ≥ 此值 → 输入异常
+    int ir_cooldown_us_ = 2000000;       // 计数冷却（µs）：上一次经过开始后此时长内的新经过不计数
     // ---- TOF 落体检测参数；默认值须与 board_common.h 的 TOF_THRESHOLD_MM / TOF_CONFIRM_FRAMES / TOF_COOLDOWN_MS /
     //      TOF_TRIGGER_DEFAULT 一致（settings.cc 有 static_assert 锁死；窗口两个值走下面的 kDefaultTof* 常量）----
     int tof_thr_mm_ = kDefaultTofThresholdMm;   // 窗口外边界（远）

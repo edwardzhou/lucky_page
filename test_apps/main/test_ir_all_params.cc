@@ -77,6 +77,34 @@ TEST(IrAllParams, FirstIssueWinsInDeclaredOrder) {
     EXPECT_EQ(static_cast<int>(IrAllParamIssue::kClearConfirmRange), static_cast<int>(Check(p)));
 }
 
+TEST(IrAllParams, CooldownField) {
+    // 第 7 项（specs/2026-12-04-ir-cooldown.md）：计数冷却 0 ~ 60 s，出厂 2 s，与其它参数无关系约束
+    const IrDetectParams d = Defs();
+    EXPECT_EQ(2000000, static_cast<int>(d.cooldown_us));
+    IrDetectParams p = Defs(); p.cooldown_us = 0;
+    EXPECT_EQ(static_cast<int>(IrAllParamIssue::kOk), static_cast<int>(Check(p)));      // 0 = 关闭
+    p.cooldown_us = 60000000;
+    EXPECT_EQ(static_cast<int>(IrAllParamIssue::kOk), static_cast<int>(Check(p)));
+    p.cooldown_us = -1;
+    EXPECT_EQ(static_cast<int>(IrAllParamIssue::kCooldownRange), static_cast<int>(Check(p)));
+    p.cooldown_us = 60000001;
+    EXPECT_EQ(static_cast<int>(IrAllParamIssue::kCooldownRange), static_cast<int>(Check(p)));
+    // 冷却 < 合并窗口 / 冷却很小：都合法（冷却只是第二道防线）
+    p = Defs(); p.gap_merge_us = 100000; p.cooldown_us = 1;
+    EXPECT_EQ(static_cast<int>(IrAllParamIssue::kOk), static_cast<int>(Check(p)));
+}
+
+TEST(IrAllParams, CooldownRangeAfterOtherRangesAndText) {
+    IrDetectParams p = Defs();
+    p.cooldown_us = -1; p.min_block_us = 200000;            // 两项范围都错：按字段顺序先报最短遮挡
+    EXPECT_EQ(static_cast<int>(IrAllParamIssue::kMinBlockRange), static_cast<int>(Check(p)));
+    p.min_block_us = 1000;
+    EXPECT_EQ(static_cast<int>(IrAllParamIssue::kCooldownRange), static_cast<int>(Check(p)));
+    const char* t = IrAllParamIssueText(IrAllParamIssue::kCooldownRange);
+    EXPECT_TRUE(t != nullptr && t[0] != '\0');
+    EXPECT_EQ(0, strcmp(t, "计数冷却时间必须在 0 ~ 60 秒之间"));
+}
+
 TEST(IrAllParams, IssueTextNeverEmpty) {
     for (int i = 0; i <= static_cast<int>(IrAllParamIssue::kQuietNotLessClear); ++i) {
         const char* t = IrAllParamIssueText(static_cast<IrAllParamIssue>(i));

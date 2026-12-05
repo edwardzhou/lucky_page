@@ -33,6 +33,7 @@ public:
         IrPassSnapshot pass;
         int64_t min_block_us = 0;        ///< 当前生效的最短有效遮挡
         int64_t gap_merge_us = 0;        ///< 当前生效的空隙合并窗口
+        int64_t cooldown_us = 0;         ///< 当前生效的计数冷却（0 = 关闭）
         int pin = -1;                    ///< 引脚（-1 = 未就绪）
         int blocked_level = -1;          ///< 遮挡电平
         bool ready = false;
@@ -57,23 +58,24 @@ public:
     /// 日志 TAG（串口 `ir debug on|off` 用它切换明细日志级别）
     static constexpr const char* kLogTag = "IrPass";
     /// 出厂参数（board_common.h 的宏；串口 irsim 自检与网页「恢复默认」都用它）
-    static constexpr IrPassParams kDefaults{IR_MIN_BLOCK_US, IR_GAP_MERGE_US};
-    /// 6 项检测参数的出厂值（网页「恢复默认」/ GET defaults 用）；须与下方常量一致（有 static_assert）
+    static constexpr IrPassParams kDefaults{IR_MIN_BLOCK_US, IR_GAP_MERGE_US, IR_COOLDOWN_US};
+    /// 7 项检测参数的出厂值（网页「恢复默认」/ GET defaults 用）；须与下方常量一致（有 static_assert）
     static constexpr IrDetectParams kDetectDefaults{};
 
     /// 启动；失败只降级。重复调用无效果（已就绪直接返回 true）。
-    /// @param params 初始 6 项参数（调用方从 Settings 读出；这里再过一次 IrAllParamsCheck，非法则回落出厂并告警）
+    /// @param params 初始 7 项参数（调用方从 Settings 读出；这里再过一次 IrAllParamsCheck，非法则回落出厂并告警）
     bool Start(const IrDetectParams& params = IrDetectParams{});
     bool ready() const { return ready_.load(); }
 
-    /// 运行期改参数（任意线程）：先过校验，失败返回 false 且不改；成功立即生效。
-    bool ApplyParams(int64_t min_block_us, int64_t gap_merge_us);
-    /// 当前生效参数（线程安全）
+    /// 运行期改计数器 3 项参数（任意线程）：先过校验，失败返回 false 且不改；成功立即生效。
+    /// @param cooldown_us 计数冷却（0 = 关闭）；**没有默认值** —— 保存/还原必须三参一起（irsim）
+    bool ApplyParams(int64_t min_block_us, int64_t gap_merge_us, int64_t cooldown_us);
+    /// 当前生效的计数器参数（线程安全）
     IrPassParams Params() const;
 
-    /// 6 项检测参数（线程安全快照）：计数器 2 项 + 轮询 2 项 + 抖动门限 + 异常时长
+    /// 7 项检测参数（线程安全快照）：计数器 3 项（含冷却）+ 轮询 2 项 + 抖动门限 + 异常时长
     IrDetectParams DetectParams() const;
-    /// 运行期改 6 项参数：先过 `IrAllParamsCheck`，失败返回 false 且**不改**；成功立即生效（线程安全）。
+    /// 运行期改 7 项参数：先过 `IrAllParamsCheck`，失败返回 false 且**不改**；成功立即生效（线程安全）。
     bool ApplyDetectParams(const IrDetectParams& p);
 
     /// 线程安全的状态快照（控制台任务调用）
@@ -135,7 +137,8 @@ private:
     // 出厂值单一来源守卫：kDetectDefaults（IrDetectParams 的默认成员）与上面的常量不许漂移
     static_assert(kDetectDefaults.min_block_us == IR_MIN_BLOCK_US && kDetectDefaults.gap_merge_us == IR_GAP_MERGE_US &&
                   kDetectDefaults.clear_confirm_us == kClearConfirmUs && kDetectDefaults.quiet_exit_us == kQuietExitUs &&
-                  kDetectDefaults.chatter_edges == (int64_t)kStormWindowEdges && kDetectDefaults.noisy_poll_us == kNoisyPollUs,
+                  kDetectDefaults.chatter_edges == (int64_t)kStormWindowEdges && kDetectDefaults.noisy_poll_us == kNoisyPollUs &&
+                  kDetectDefaults.cooldown_us == IR_COOLDOWN_US,
                   "IrDetectParams 出厂值与 IrSensor 常量不一致（改了一边要同时改另一边）");
     /// 中断模式下边沿率连续 3 秒 ≥ 此值 → 判"输入异常"（告警 + ir 显示）
     static constexpr int64_t kNoisyEdgeRate = 500;

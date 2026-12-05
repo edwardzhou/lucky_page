@@ -207,14 +207,15 @@ if code == 200:
     code2, data2, _ = call("GET", "/api/status")
     check("校时后 /api/status time_synced 或 now 合理", code2 == 200 and b"now" in data2)
 
-print("\n⑤c 红外计数检测参数 6 项（specs/2026-11-28-ir-params-ui + specs/2026-12-03-ir-all-params；可逆：改 → 读回 → 还原；负例不落库）")
-IR_FIELDS = ("min_block_us", "gap_merge_us", "clear_confirm_us", "quiet_exit_us", "chatter_edges", "noisy_poll_us")
+print("\n⑤c 红外计数检测参数 7 项（specs/2026-11-28-ir-params-ui + specs/2026-12-03-ir-all-params + specs/2026-12-04-ir-cooldown；可逆：改 → 读回 → 还原；负例不落库）")
+IR_FIELDS = ("min_block_us", "gap_merge_us", "clear_confirm_us", "quiet_exit_us", "chatter_edges", "noisy_poll_us", "cooldown_us")
 code, data, _ = call("GET", "/api/ir")
 ir0 = json.loads(data) if code == 200 else None
-check("GET /api/ir 含 6 参数/默认值/范围/状态", ir0 is not None and all(k in ir0 for k in IR_FIELDS)
+check("GET /api/ir 含 7 参数/默认值/范围/状态", ir0 is not None and all(k in ir0 for k in IR_FIELDS)
       and all(k in ir0.get("defaults", {}) for k in IR_FIELDS)
       and all(f"{k}_{s}" in ir0.get("range", {}) for k in IR_FIELDS for s in ("min", "max"))
-      and "polling" in ir0.get("status", {}) and "edge_rate" in ir0.get("status", {}),
+      and "polling" in ir0.get("status", {}) and "edge_rate" in ir0.get("status", {})
+      and "suppressed" in ir0.get("status", {}),
       f"HTTP {code}: {data[:120]!r}")
 expect_status("PUT 参数越界 → 400", "PUT", "/api/ir", 400, json.dumps({"min_block_us": 999999}))
 expect_status("PUT min == gap（都在范围内）→ 400", "PUT", "/api/ir", 400,
@@ -229,6 +230,12 @@ expect_status("PUT 异常判定越界（0.999 s）→ 400", "PUT", "/api/ir", 40
 expect_status("PUT 关系：退出安静 < 畅通确认 → 400", "PUT", "/api/ir", 400,
               json.dumps({"clear_confirm_us": 6000, "quiet_exit_us": 5000}))
 expect_status("PUT 新字段非整数 → 400", "PUT", "/api/ir", 400, json.dumps({"chatter_edges": 1.5}))
+# 2026-12-04 第 7 项「计数冷却」：负例必须是真正越界的值（60 s 是合法上限，不能用）
+check("GET /api/ir 出厂冷却 = 2000 ms", ir0 is not None and ir0.get("defaults", {}).get("cooldown_us") == 2000000,
+      f"defaults.cooldown_us={ir0.get('defaults', {}).get('cooldown_us') if ir0 else None}")
+expect_status("PUT 冷却越界（60.001 s）→ 400", "PUT", "/api/ir", 400, json.dumps({"cooldown_us": 60000001}))
+expect_status("PUT 冷却为负 → 400", "PUT", "/api/ir", 400, json.dumps({"cooldown_us": -1}))
+expect_status("PUT 冷却非整数 → 400", "PUT", "/api/ir", 400, json.dumps({"cooldown_us": 1500.5}))
 if ir0 is not None:
     after_bad = json.loads(call("GET", "/api/ir")[1])
     check("负例后设备参数未变", all(after_bad.get(k) == ir0.get(k) for k in IR_FIELDS))
@@ -248,11 +255,21 @@ if ir0 is not None:
         check("PUT 旧 2 字段 → 200 且新 4 项不被清掉", code == 200 and back.get("min_block_us") == 2000
               and back.get("gap_merge_us") == 1500000 and back.get("chatter_edges") == 160,
               f"HTTP {code}；读回 {back.get('min_block_us')}/{back.get('gap_merge_us')}/{back.get('chatter_edges')}")
+        # 只传冷却（第 7 项）：其余 6 项必须沿用当前值；0 = 关闭冷却也是合法值
+        cool = 0 if ir0.get("cooldown_us") != 0 else 1500000
+        code, body, _ = call("PUT", "/api/ir", json.dumps({"cooldown_us": cool}))
+        back = json.loads(call("GET", "/api/ir")[1])
+        check("PUT 只传冷却 → 200 且读回立即生效", code == 200 and back.get("cooldown_us") == cool,
+              f"HTTP {code}；读回 {back.get('cooldown_us')}（期望 {cool}）")
+        check("PUT 只传冷却：其余 6 项沿用当前值",
+              all(back.get(k) == v for k, v in (("min_block_us", 2000), ("gap_merge_us", 1500000), ("clear_confirm_us", 4000),
+                                                ("quiet_exit_us", 30000), ("chatter_edges", 160), ("noisy_poll_us", 6000000))),
+              "读回 " + "/".join(str(back.get(k)) for k in IR_FIELDS[:6]))
     finally:
         # 铁律 17：还原用整体原值，不猜；还原后必须读回复核
         call("PUT", "/api/ir", json.dumps({k: ir0[k] for k in IR_FIELDS}))
         back = json.loads(call("GET", "/api/ir")[1])
-        check("还原后 6 项与原始一致", all(back.get(k) == ir0.get(k) for k in IR_FIELDS),
+        check("还原后 7 项与原始一致", all(back.get(k) == ir0.get(k) for k in IR_FIELDS),
               "读回 " + "/".join(str(back.get(k)) for k in IR_FIELDS))
 
 print("\n⑤c-2 TOF 落体检测（specs/2026-12-02-vl53l0x-tof；只读 + 负例，不改参数、不触发）")

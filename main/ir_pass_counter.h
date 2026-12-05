@@ -28,6 +28,7 @@ enum class IrPassState {
 struct IrPassParams {
     int64_t min_block_us = 1000;        ///< 最短有效遮挡（µs）；非法（<0）按 0 兜底
     int64_t gap_merge_us = 1000000;     ///< 空隙合并窗口（µs）；非法（<1）按 1 兜底
+    int64_t cooldown_us = 2000000;      ///< 计数冷却（µs，specs/2026-12-04-ir-cooldown.md）；非法（<0）按 0 兜底，0 = 关闭
 };
 
 // ---- 参数可配置（设计 specs/2026-11-28-ir-params-ui.md §1）：范围与关系校验（纯函数）----
@@ -48,7 +49,7 @@ IrParamIssue IrParamsCheck(int64_t min_block_us, int64_t gap_merge_us);
 /// 问题的中文说明（接口/页面共用，不回空串）
 const char* IrParamIssueText(IrParamIssue issue);
 
-// ---- 全部检测参数（6 项，specs/2026-12-03-ir-all-params.md）：网页「检测参数」/ PUT /api/ir / 驱动共用 ----
+// ---- 全部检测参数（7 项：6 项见 specs/2026-12-03-ir-all-params.md，冷却见 specs/2026-12-04-ir-cooldown.md）：网页「检测参数」/ PUT /api/ir / 驱动共用 ----
 struct IrDetectParams {
     int64_t min_block_us = 1000;        ///< 最短有效遮挡（短于此 = 毛刺）
     int64_t gap_merge_us = 1000000;     ///< 空隙合并窗口
@@ -56,11 +57,13 @@ struct IrDetectParams {
     int64_t quiet_exit_us = 20000;      ///< 抖动轮询：连续畅通 ≥ 此值退出轮询、回到中断模式
     int64_t chatter_edges = 150;        ///< 10 ms 窗口内边沿 ≥ 此值 → 判线路在抖、切轮询（150 = 15 kHz）
     int64_t noisy_poll_us = 5000000;    ///< 轮询中无一次确认畅通 ≥ 此值 → 判输入异常（noisy）
+    int64_t cooldown_us = 2000000;      ///< 计数冷却（第 7 项）：冷却内的新经过不计数（放最后：不破坏既有聚合初始化顺序）
 };
 constexpr int64_t kIrClearConfirmMinUs = 1000, kIrClearConfirmMaxUs = 50000;
 constexpr int64_t kIrQuietExitMinUs = 5000, kIrQuietExitMaxUs = 1000000;
 constexpr int64_t kIrChatterEdgesMin = 20, kIrChatterEdgesMax = 2000;
 constexpr int64_t kIrNoisyPollMinUs = 1000000, kIrNoisyPollMaxUs = 60000000;
+constexpr int64_t kIrCooldownMinUs = 0, kIrCooldownMaxUs = 60000000;   // 0 = 关闭冷却
 
 enum class IrAllParamIssue {
     kOk = 0,
@@ -70,11 +73,12 @@ enum class IrAllParamIssue {
     kQuietExitRange,    ///< quiet_exit_us 不在 [5 ms, 1 s]
     kChatterEdgesRange, ///< chatter_edges 不在 [20, 2000]
     kNoisyPollRange,    ///< noisy_poll_us 不在 [1 s, 60 s]
+    kCooldownRange,     ///< cooldown_us 不在 [0, 60 s]
     kMinNotLess,        ///< min_block_us ≥ gap_merge_us
     kClearNotLessGap,   ///< clear_confirm_us ≥ gap_merge_us（否则每个空隙都会结束经过）
     kQuietNotLessClear, ///< quiet_exit_us < clear_confirm_us（否则永远到不了 quiet）
 };
-/// 6 项参数整体校验：范围先于关系，字段按结构体顺序，返回**首个**问题
+/// 7 项参数整体校验：范围先于关系，字段按结构体顺序，返回**首个**问题
 IrAllParamIssue IrAllParamsCheck(const IrDetectParams& p);
 /// 问题的中文说明（不回空串）
 const char* IrAllParamIssueText(IrAllParamIssue issue);
@@ -88,6 +92,7 @@ struct IrPassEvent {
         kPassStart,   ///< 物体确认（已计数）
         kReblock,     ///< 窗口内再次遮挡 → 判为同一物体的空隙
         kGlitch,      ///< 短于 min_block 的脉冲，已忽略
+        kSuppressed,  ///< 冷却期内的新经过：不计数（序号 0），冷却基准已续期（specs/2026-12-04-ir-cooldown.md）
         kPassEnd,     ///< 畅通满窗口，本次经过结束
     };
     Kind kind = Kind::kNone;
@@ -114,6 +119,7 @@ struct IrPassSnapshot {
     int64_t longest_pass_us = 0;        ///< 最长 / 最短经过（调参用）
     int64_t shortest_pass_us = 0;
     int64_t glitches = 0;               ///< 被忽略的毛刺数
+    int64_t suppressed = 0;             ///< 冷却期内被抑制（不计数）的新经过数
 };
 
 class IrPassCounter {
@@ -144,8 +150,12 @@ public:
     /// （进行中的经过，其"结束"到期时刻按新窗口重算）。任意时刻可调。
     bool SetParams(int64_t min_block_us, int64_t gap_merge_us);
 
+    /// 运行期改冷却：范围 [0, 60 s]，失败返回 false 且**不改**；成功立即生效，冷却基准不变
+    bool SetCooldownUs(int64_t cooldown_us);
+
     int64_t min_block_us() const { return min_block_us_; }
     int64_t gap_merge_us() const { return gap_merge_us_; }
+    int64_t cooldown_us() const { return cooldown_us_; }
 
 private:
     int64_t ClampNow(int64_t now_us);                       ///< 时间单调保护
@@ -156,6 +166,8 @@ private:
 
     int64_t min_block_us_;   ///< 可运行期修改（SetParams）
     int64_t gap_merge_us_;
+    int64_t cooldown_us_;  ///< 可运行期修改（SetCooldownUs）
+    int64_t cool_base_us_ = -1;   ///< 最近一次被确认的新经过（计数或抑制）的首次遮挡时刻；-1 = 无基准
 
     IrPassState state_ = IrPassState::kIdle;
     bool level_blocked_ = false;
@@ -179,6 +191,7 @@ private:
     int64_t count_ = 0;
     int64_t passes_ended_ = 0;
     int64_t glitches_ = 0;
+    int64_t suppressed_ = 0;
     int64_t longest_pass_us_ = 0;
     int64_t shortest_pass_us_ = 0;
     IrPassSnapshot last_;           ///< 上次已结束经过的明细
